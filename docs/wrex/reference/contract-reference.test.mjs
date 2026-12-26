@@ -1,0 +1,40 @@
+import {capabilityReport,ownerState,ownership,localFarm,beginAttempt,reconcile,inspect} from "./contract-reference.mjs";
+const results=[];
+function test(name,fn){try{fn();results.push({name,ok:true})}catch(e){results.push({name,ok:false,error:e.message})}}
+function eq(a,b){if(JSON.stringify(a)!==JSON.stringify(b))throw Error("not equal")}
+function rejects(f,code){try{f()}catch(e){eq(e.message,code);return}throw Error("expected rejection")}
+const c={provider:"flashforge",model:"Creator 5 Pro",identity:"printer-A",firmware:"2.0.0",adapter:"bridge-v1",observed:true};
+const verification={status:{passed:true,identity:c.identity,firmware:c.firmware,adapter:c.adapter,feature:"status"},start:{passed:true,identity:c.identity,firmware:c.firmware,adapter:c.adapter,feature:"start"}};
+test("Model support is not verification",()=>eq(capabilityReport(c).features.status,{evidence:"candidate",pilotAvailable:false}));
+test("Verified status requires current observation",()=>{eq(capabilityReport({...c,verification}).features.status.pilotAvailable,true);eq(capabilityReport({...c,verification,observed:false}).features.status.pilotAvailable,false)});
+test("Firmware change invalidates verified feature",()=>eq(capabilityReport({...c,firmware:"2.0.2",verification}).features.status.evidence,"candidate"));
+test("Mismatched provider/model cannot enable feature",()=>eq(capabilityReport({...c,model:"K1 Max",verification}).matched,false));
+test("Even verified start is disabled in pilot",()=>eq(capabilityReport({...c,verification}).features.start.pilotAvailable,false));
+const o={physicalId:"printer-A",session:"session-A"},claim={...o,op:"claim",identityVerified:true,osLockHeld:true,handoffConfirmed:true};
+const empty=ownerState(o.physicalId),held=ownership(empty,claim),evt={...o,generation:held.generation};
+test("Claim requires cooperating lock and confirmed handoff",()=>rejects(()=>ownership(empty,{...claim,osLockHeld:false}),"claim_blocked"));
+test("Second owner rejected",()=>rejects(()=>ownership(held,{...claim,session:"session-B"}),"claim_blocked"));
+test("Different identity rejected",()=>rejects(()=>ownership(held,{...evt,physicalId:"printer-B",op:"release"}),"identity_mismatch"));
+const pending=ownership(held,{...evt,op:"record_pending",operationId:"op-1"});
+test("Unresolved command blocks release",()=>rejects(()=>ownership(pending,{...evt,op:"release",drained:true,activePrintResolved:true}),"unsafe_release"));
+const lost=ownership(pending,{...evt,op:"lost"});
+test("Crash/loss does not unlock unresolved operation",()=>rejects(()=>ownership(lost,claim),"claim_blocked"));
+test("Wrong operation cannot recover",()=>rejects(()=>ownership(lost,{...claim,op:"recover",reviewedPhysicalState:true,resolvedOperationId:"op-2"}),"unresolved_operation"));
+test("Explicit review then fresh generation fences stale owner",()=>{const recovered=ownership(lost,{...claim,op:"recover",reviewedPhysicalState:true,resolvedOperationId:"op-1"});const h=ownership(recovered,{...claim,session:"session-B"});eq(h.generation,2);rejects(()=>ownership(h,{...evt,op:"release"}),"stale_owner")});
+const f=localFarm([{id:"black",remainingMg:100000},{id:"white",remainingMg:10000},{id:"red",remainingMg:10000}]);
+const a={id:"try-1",plateId:"plate-1",sliceHash:"a".repeat(64),bindings:[{tool:0,spoolId:"black",estimatedMg:2440},{tool:1,spoolId:"white",estimatedMg:300},{tool:2,spoolId:"red",estimatedMg:140}],operatorConfirmed:true,authority:"local"};
+const active=beginAttempt(f,a);
+const done={attemptId:"try-1",outcome:"finished",usage:[{tool:0,mg:2440,basis:"estimate"},{tool:1,mg:300,basis:"estimate"},{tool:2,mg:140,basis:"estimate"}],operatorConfirmed:true,authority:"local"};
+const completed=reconcile(active,done);
+test("Multicolor plate deducts each mapped spool exactly once",()=>eq(completed.spools.map(s=>s.remainingMg),[97560,9700,9860]));
+test("Replayed completion no duplicate deduction",()=>eq(reconcile(completed,done),completed));
+test("Changed completion is a conflict",()=>rejects(()=>reconcile(completed,{...done,usage:done.usage.map(u=>({...u,mg:0,basis:"actual"}))}),"conflicting_replay"));
+test("Inspection does not deduct stock",()=>{const inspected=inspect(completed,{attemptId:"try-1",decision:"accepted",operatorConfirmed:true});eq(inspected.ledger,completed.ledger);eq(inspected.spools,completed.spools)});
+test("Hosted authority cannot update local ledger",()=>rejects(()=>reconcile(active,{...done,authority:"hosted"}),"wrong_authority"));
+test("Overdraw is atomic, no partial deduction",()=>{const before=JSON.stringify(active);rejects(()=>reconcile(active,{...done,usage:[{tool:0,mg:10,basis:"actual"},{tool:1,mg:10001,basis:"actual"},{tool:2,mg:0,basis:"actual"}]}),"stock_review_required");eq(JSON.stringify(active),before)});
+test("Failed print cannot deduct full estimate implicitly",()=>rejects(()=>reconcile(active,{...done,outcome:"failed"}),"invalid_usage"));
+test("Partial failed print explicit zero/actual usage",()=>{const r=reconcile(active,{...done,outcome:"failed",usage:[{tool:0,mg:10,basis:"actual"},{tool:1,mg:0,basis:"actual"},{tool:2,mg:0,basis:"actual"}]});eq(r.spools.map(x=>x.remainingMg),[99990,10000,10000])});
+test("Missing tool usage cannot reconcile",()=>rejects(()=>reconcile(active,{...done,usage:done.usage.slice(0,2)}),"invalid_reconciliation"));
+test("Duplicate active plate rejected",()=>rejects(()=>beginAttempt(active,{...a,id:"try-2"}),"duplicate_attempt"));
+console.log(JSON.stringify(results,null,2));
+if (results.some(t=>!t.ok)) throw Error("Contract test failure");

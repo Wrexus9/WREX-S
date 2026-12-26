@@ -107,6 +107,9 @@ std::string AppConfig::get_hms_host()
 
 bool AppConfig::get_stealth_mode()
 {
+    // Local-only is a session policy, not merely a logged-out cloud account.
+    if (m_wrex_active_cloud_providers.empty())
+        return true;
     // Until the wizard is finished, default to stealth unless a cloud account is signed in.
     if (!m_cloud_logged_in && !get_bool("firstguide","finish")) {
         return true;
@@ -475,6 +478,12 @@ void AppConfig::set_defaults()
     if (get("slicer_uuid").empty()) {
         boost::uuids::uuid uuid = boost::uuids::random_generator()();
         set("slicer_uuid", to_string(uuid));
+    }
+
+    // WREX: legacy provider lists and installed plugins do not grant cloud consent.
+    for (const char* key : { "wrex_enable_orca_cloud", "wrex_enable_bambu_cloud", "wrex_enable_bambu_lan", "wrex_background_preset_updates" }) {
+        if (get(key).empty())
+            set_bool(key, false);
     }
 
     // Orca
@@ -1027,17 +1036,8 @@ std::string AppConfig::load(bool read_only)
                 m_storage.erase(it_section);
         }
 
-        // Default for new installs
-        if (get(SETTING_CLOUD_PROVIDERS).empty()) {
-            // Migrate add bbl cloud if installed_networking is true
-            bool enable_bbl_cloud = get_bool("installed_networking");
-            if (enable_bbl_cloud) {
-                // Legacy Bambu-only user: give them both providers
-                set(SETTING_CLOUD_PROVIDERS, "orca;bbl");
-            } else {
-                set(SETTING_CLOUD_PROVIDERS, "orca");
-            }
-        }
+        // Do not migrate a legacy cloud-provider list into WREX consent.
+
     }
 
     // Override missing or keys with their defaults.
@@ -1844,39 +1844,23 @@ void AppConfig::clear_remind_network_update_later()
 
 std::vector<std::string> AppConfig::get_cloud_providers() const
 {
-    std::vector<std::string> result;
-    std::string providers = get(SETTING_CLOUD_PROVIDERS);
-    if (providers.empty()) {
-        result.push_back("orca");
-        return result;
-    }
-
-    std::stringstream ss(providers);
-    std::string provider;
-    while (std::getline(ss, provider, ';')) {
-        if (!provider.empty())
-            result.push_back(provider);
-    }
-    // Ensure "orca" is always present
-    if (std::find(result.begin(), result.end(), "orca") == result.end()) {
-        result.insert(result.begin(), "orca");
-    }
-    return result;
+    std::vector<std::string> providers;
+    if (get_bool("wrex_enable_orca_cloud"))
+        providers.emplace_back("orca");
+    if (get_bool("wrex_enable_bambu_cloud"))
+        providers.emplace_back("bbl");
+    return providers;
 }
 
 void AppConfig::set_cloud_providers(const std::vector<std::string>& providers)
 {
-    std::string joined;
-    for (size_t i = 0; i < providers.size(); ++i) {
-        if (i > 0) joined += ";";
-        joined += providers[i];
-    }
-    set(SETTING_CLOUD_PROVIDERS, joined);
+    set_bool("wrex_enable_orca_cloud", std::find(providers.begin(), providers.end(), "orca") != providers.end());
+    set_bool("wrex_enable_bambu_cloud", std::find(providers.begin(), providers.end(), "bbl") != providers.end());
 }
 
 bool AppConfig::has_cloud_provider(const std::string& provider) const
 {
-    auto providers = get_cloud_providers();
+    const auto providers = get_cloud_providers();
     return std::find(providers.begin(), providers.end(), provider) != providers.end();
 }
 
@@ -1891,11 +1875,23 @@ void AppConfig::add_cloud_provider(const std::string& provider)
 
 void AppConfig::remove_cloud_provider(const std::string& provider)
 {
-    if (provider == "orca")
-        return; // Cannot remove orca
     auto providers = get_cloud_providers();
     providers.erase(std::remove(providers.begin(), providers.end(), provider), providers.end());
     set_cloud_providers(providers);
+}
+
+void AppConfig::initialize_wrex_cloud_policy()
+{
+    if (m_wrex_cloud_policy_initialized)
+        return;
+    m_wrex_active_cloud_providers = get_cloud_providers();
+    m_wrex_bambu_lan_active = get_bool("wrex_enable_bambu_lan");
+    m_wrex_cloud_policy_initialized = true;
+}
+
+bool AppConfig::is_cloud_provider_active(const std::string& provider) const
+{
+    return std::find(m_wrex_active_cloud_providers.begin(), m_wrex_active_cloud_providers.end(), provider) != m_wrex_active_cloud_providers.end();
 }
 
 void AppConfig::reset_selections()

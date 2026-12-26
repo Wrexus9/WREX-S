@@ -2955,7 +2955,7 @@ wxMenu* MainFrame::generate_help_menu()
     //        //TODO
     //    });
     // Check New Version
-    append_menu_item(helpMenu, wxID_ANY, _L("Check for Updates"), _L("Check for Updates"),
+    append_menu_item(helpMenu, wxID_ANY, _L("Check upstream OrcaSlicer releases"), _L("Check upstream OrcaSlicer releases (not WREX-S updates)"),
         [](wxCommandEvent&) {
             wxGetApp().check_new_version_sf(true, 1);
         }, "", nullptr, []() {

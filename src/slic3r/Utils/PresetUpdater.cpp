@@ -306,7 +306,8 @@ PresetUpdater::priv::priv()
 	, cancel(false)
 {
 	//BBS: refine preset updater logic
-	enabled_version_check = true;
+	// Upstream release checks are manual in WREX-S.
+	enabled_version_check = false;
 	set_download_prefs(GUI::wxGetApp().app_config);
 	// Install indicies from resources. Only installs those that are either missing or older than in resources.
 	check_installed_vendor_profiles();
@@ -1387,6 +1388,7 @@ void PresetUpdater::stop()
 //BBS: refine the preset updater logic
 void PresetUpdater::sync(std::string http_url, std::string language, std::string plugin_version, PresetBundle * /*preset_bundle*/)
 {
+    if (!GUI::wxGetApp().app_config->get_bool("wrex_background_preset_updates")) return;
 	//p->set_download_prefs(GUI::wxGetApp().app_config);
 	if (!p->enabled_version_check && !p->enabled_config_update) { return; }
 
@@ -1428,7 +1430,8 @@ void PresetUpdater::check_vendor_update(const std::string& vendor_id)
     if (vendor_id.empty()) return;
     // Stealth mode can be switched off mid-session, so it is checked before the vendor is marked
     // as checked: the next printer change after that still queries the server.
-    if (GUI::wxGetApp().app_config->get_stealth_mode()) return;
+    if (!GUI::wxGetApp().app_config->get_bool("wrex_background_preset_updates") ||
+        GUI::wxGetApp().app_config->get_stealth_mode_setting()) return;
 
     if (!p->checked_vendors.insert(vendor_id).second)
         return;

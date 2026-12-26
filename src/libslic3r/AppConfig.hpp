@@ -446,12 +446,17 @@ public:
     void set_remind_network_update_later(bool remind);
     void clear_remind_network_update_later();
 
-    // Cloud providers (semicolon-delimited, e.g. "orca;bambu")
+    // Explicit provider choices are persisted; the native session captures them once at startup.
+    // Changes in Preferences take effect only when the application is reopened.
     std::vector<std::string> get_cloud_providers() const;
     void set_cloud_providers(const std::vector<std::string>& providers);
     bool has_cloud_provider(const std::string& provider) const;
     void add_cloud_provider(const std::string& provider);
     void remove_cloud_provider(const std::string& provider);
+    void initialize_wrex_cloud_policy();
+    const std::vector<std::string>& active_cloud_providers() const { return m_wrex_active_cloud_providers; }
+    bool is_cloud_provider_active(const std::string& provider) const;
+    bool is_bambu_lan_active() const { return m_wrex_bambu_lan_active; }
 
 private:
 	template<typename T>
@@ -493,6 +498,9 @@ private:
 	// Whether the existing version is before system profiles & configuration updating
 	bool                                                        m_legacy_datadir;
 	bool                                                        m_cloud_logged_in{false};
+    bool m_wrex_cloud_policy_initialized{false};
+    bool m_wrex_bambu_lan_active{false};
+    std::vector<std::string> m_wrex_active_cloud_providers;
 
 	std::string                                                 m_loading_path;
 

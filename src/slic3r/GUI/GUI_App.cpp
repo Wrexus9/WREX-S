@@ -600,37 +600,6 @@ private:
 };
 
 #ifdef __linux__
-static void migrate_flatpak_legacy_datadir(const boost::filesystem::path &data_dir_path)
-{
-    if (!is_running_in_flatpak())
-        return; // Not running as a Flatpak, nothing to migrate.
-    
-    namespace fs = boost::filesystem;
-
-    if (fs::exists(data_dir_path)){
-        std::cerr << "New Flatpak data dir: " << data_dir_path << std::endl;
-        return;
-    }
-    std::cerr << "Migrating Flatpak data dir: " << data_dir_path << std::endl;
-
-    std::string legacy_data_dir_str = data_dir_path.string();
-    boost::replace_first(legacy_data_dir_str, "com.orcaslicer.OrcaSlicer", "io.github.softfever.OrcaSlicer");
-    const fs::path legacy_data_dir(legacy_data_dir_str);
-
-    std::cerr << "Legacy Flatpak data dir: " << legacy_data_dir << std::endl;
-
-    if ( ! fs::exists(legacy_data_dir) || ! fs::is_directory(legacy_data_dir))
-        return;
-    std::cerr << "Legacy Flatpak data dir exists: " << legacy_data_dir << std::endl;
-
-    try {
-        std::cerr << "Migrating Flatpak data dir from " << legacy_data_dir << " to " << data_dir_path << std::endl;
-        copy_directory_recursively(legacy_data_dir, data_dir_path);
-    } catch (const std::exception &ex) {
-        std::cerr << "Failed to migrate Flatpak data dir from " << legacy_data_dir << " to " << data_dir_path << ": " << ex.what() << std::endl;
-    }
-}
-
 bool static check_old_linux_datadir(const wxString& app_name) {
     // If we are on Linux and the datadir does not exist yet, look into the old
     // location where the datadir was before version 2.3. If we find it there,
@@ -1141,7 +1110,7 @@ void GUI_App::post_init()
         CallAfter([this] {
             bool cw_showed = this->config_wizard_startup();
 
-            if (!app_config->get_stealth_mode()) {
+            if (app_config->get_bool("wrex_background_preset_updates") && !app_config->get_stealth_mode_setting()) {
                 std::string http_url = get_http_url(app_config->get_country_code());
                 std::string language = GUI::into_u8(current_language_code());
                 std::string network_ver = Slic3r::NetworkAgent::get_version();
@@ -1149,7 +1118,7 @@ void GUI_App::post_init()
                 this->preset_updater->sync(http_url, language, network_ver, sys_preset ? preset_bundle : nullptr);
             }
 
-            this->check_new_version_sf();
+            // WREX never automatically checks for or suggests installing upstream releases.
             if (!cw_showed)
                 this->check_legacy_user_filament_presets(false);
             const auto cloud_provider = get_printer_cloud_provider();
@@ -2752,7 +2721,7 @@ void GUI_App::init_webview_runtime()
 void GUI_App::init_app_config()
 {
 	// Profiles for the alpha are stored into the PrusaSlicer-alpha directory to not mix with the current release.
-    SetAppName(SLIC3R_APP_KEY);
+    SetAppName(WREX_APP_KEY);
 //	SetAppName(SLIC3R_APP_KEY "-alpha");
 //  SetAppName(SLIC3R_APP_KEY "-beta");
 //	SetAppDisplayName(SLIC3R_APP_NAME);
@@ -2766,7 +2735,7 @@ void GUI_App::init_app_config()
 #ifdef __linux__
         // The same lookup the start-up code performs before GUI_App exists, so both read one file.
         const boost::filesystem::path data_dir_path(default_data_dir());
-        migrate_flatpak_legacy_datadir(data_dir_path);
+        // Do not migrate a stock OrcaSlicer profile or account into the WREX data directory.
         set_data_dir(data_dir_path.string());
         if (!boost::filesystem::exists(data_dir_path))
             boost::filesystem::create_directory(data_dir_path);
@@ -2782,7 +2751,7 @@ void GUI_App::init_app_config()
         // On macOS, the executable is inside the .app bundle.
         _app_folder = _app_folder.parent_path().parent_path().parent_path();
 #endif
-        boost::filesystem::path app_data_dir_path = _app_folder / "data_dir";
+        boost::filesystem::path app_data_dir_path = _app_folder / "wrex_data_dir";
         if (boost::filesystem::exists(app_data_dir_path)) {
             set_data_dir(app_data_dir_path.string());
         }
@@ -2856,6 +2825,14 @@ void GUI_App::init_app_config()
         }
 #endif // _WIN32
     }
+    // Freeze provider choices before any network, plugin or webview initialization.
+    // A broken settings file cannot grant consent.
+    if (m_config_corrupted) {
+        app_config->set_cloud_providers({});
+        app_config->set_bool("wrex_enable_bambu_lan", false);
+        app_config->set_bool("wrex_background_preset_updates", false);
+    }
+    app_config->initialize_wrex_cloud_policy();
     // Speed Dial opens on a bare Space from any page by default. Seed the flag so Preferences and the
     // MainFrame shortcut read the same value; an existing config (true or false) is left untouched.
     if (app_config->get("enable_speed_dial").empty())
@@ -3648,7 +3625,7 @@ bool GUI_App::on_init_inner()
     // Set cloud plugin directory from previous session so cloud-installed
     // plugins are discovered even before the network agent is ready.
     const std::string preset_folder = app_config->get("preset_folder");
-    if (!preset_folder.empty()) {
+    if (app_config->is_cloud_provider_active(ORCA_CLOUD_PROVIDER) && !preset_folder.empty()) {
         plugin_mgr.set_cloud_user(preset_folder);
     }
 
@@ -3914,7 +3891,8 @@ bool GUI_App::on_init_inner()
 
 void GUI_App::copy_network_if_available()
 {
-    if (app_config->get("update_network_plugin") != "true")
+    if ((!app_config->is_bambu_lan_active() && !app_config->is_cloud_provider_active(BBL_CLOUD_PROVIDER)) ||
+        app_config->get("update_network_plugin") != "true")
         return;
 
     bool had_cache = false;
@@ -4072,7 +4050,8 @@ bool GUI_App::on_init_network(bool try_backup)
         }
     }
 
-    auto should_load_networking_plugin = app_config->get_bool("installed_networking");
+    const bool should_load_networking_plugin = app_config->get_bool("installed_networking") &&
+        (app_config->is_bambu_lan_active() || app_config->is_cloud_provider_active(BBL_CLOUD_PROVIDER));
 
     // Normalize an older full-version identity to the AA.BB.CC series before it drives loading.
     migrate_network_plugin_config();
@@ -5138,6 +5117,12 @@ void GUI_App::ShowUserLogin(bool show, const std::string& provider)
 {
     // Show user Login Dialog for specified cloud
     if (show) {
+        if (!m_agent || !m_agent->get_cloud_agent(provider)) {
+            MessageDialog dlg(mainframe, _L("This cloud provider is disabled. Enable it in Preferences > Online, then close and reopen WREX-S."),
+                              _L("Cloud provider disabled"), wxOK | wxICON_INFORMATION);
+            dlg.ShowModal();
+            return;
+        }
         try {
             delete login_dlg;
             auto cloud_agent = m_agent->get_cloud_agent(provider);
@@ -5392,7 +5377,7 @@ void GUI_App::request_login(bool show_user_info, const std::string& provider/* =
 
 void GUI_App::get_login_info(const std::string& provider/* = ORCA_CLOUD_PROVIDER*/)
 {
-    if (m_agent) {
+    if (m_agent && m_agent->get_cloud_agent(provider)) {
         if (m_agent->is_user_login(provider)) {
             std::string login_cmd = m_agent->build_login_cmd(provider);
             wxString strJS = wxString::Format("window.postMessage(%s)", from_u8(login_cmd));
@@ -5806,6 +5791,12 @@ std::string GUI_App::handle_web_request(std::string cmd)
 
 void GUI_App::open_orca_cloud(const std::string& next)
 {
+    if (!m_agent || !m_agent->get_cloud_agent(ORCA_CLOUD_PROVIDER)) {
+        MessageDialog dlg(mainframe, _L("Orca Cloud is disabled. Enable it in Preferences > Online, then close and reopen WREX-S."),
+                          _L("Cloud provider disabled"), wxOK | wxICON_INFORMATION);
+        dlg.ShowModal();
+        return;
+    }
     // Remembered so a login while the pane is open re-seeds the same page rather than the default.
     m_cloud_open_path = next;
     // Deferred: set_cloud_mode() may create the second native webview, so this must not run inside
@@ -6112,7 +6103,7 @@ wxString GUI_App::cloud_webview_handoff(const std::string& next)
 
 void GUI_App::request_cloud_web_session(const std::string& state)
 {
-    if (state.empty())
+    if (!m_agent || !m_agent->get_cloud_agent(ORCA_CLOUD_PROVIDER) || app_config->get_stealth_mode_setting() || state.empty())
         return;
 
     // Only the newest request counts: a newer state supersedes any mint or login still in flight.
@@ -6627,6 +6618,9 @@ void maybe_attach_updater_signature(Http& http, const std::string& canonical_que
 
 void GUI_App::check_new_version_sf(bool show_tips, int by_user)
 {
+    // Upstream releases can be inspected explicitly, never as a WREX-S automatic upgrade.
+    if (by_user == 0)
+        return;
     AppConfig* app_config = wxGetApp().app_config;
     bool       check_stable_only = app_config->get_bool("check_stable_update_only");
     auto version_check_url = app_config->version_check_url();

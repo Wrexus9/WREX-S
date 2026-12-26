@@ -1078,7 +1078,12 @@ wxBoxSizer *PreferencesDialog::create_item_checkbox(wxString title, wxString too
         app_config->set_bool(param, checkbox->GetValue());
         app_config->save();
 
-        if (param == "sync_user_preset") {
+        if (param == "wrex_enable_orca_cloud" || param == "wrex_enable_bambu_cloud" || param == "wrex_enable_bambu_lan") {
+            MessageDialog dlg(this, _L("This choice takes effect when you close and reopen WREX-S. The current session keeps its existing connection policy until then."),
+                              _L("Restart Required"), wxOK | wxICON_INFORMATION);
+            dlg.ShowModal();
+        }
+        else if (param == "sync_user_preset") {
             bool sync = app_config->get("sync_user_preset") == "true" ? true : false;
             if (sync) {
                 wxGetApp().start_sync_user_preset();
@@ -2230,8 +2235,9 @@ void PreferencesDialog::create_items()
     //// ONLINE > Cloud Providers
     g_sizer->Add(create_item_title(_L("Cloud Providers")), 1, wxEXPAND);
 
-    auto item_bambu_cloud     = create_item_bambu_cloud(_L("Enable Bambu Cloud"), _L("Allow logging into Bambu Cloud alongside Orca Cloud. When enabled, a Bambu login section appears on the homepage."));
-    g_sizer->Add(item_bambu_cloud);
+    g_sizer->Add(create_item_checkbox(_L("Enable Orca Cloud"), _L("Opt in to Orca Cloud services. This requires restarting WREX-S."), "wrex_enable_orca_cloud", _L("(Requires restart)")));
+    g_sizer->Add(create_item_checkbox(_L("Enable Bambu Cloud"), _L("Opt in to Bambu Cloud services independently of Orca Cloud. This requires restarting WREX-S."), "wrex_enable_bambu_cloud", _L("(Requires restart)")));
+    g_sizer->Add(create_item_checkbox(_L("Enable Bambu LAN plugin"), _L("Allow the optional vendor networking plugin for supported local printers. The vendor plugin is not verified to be offline-only. This requires restarting WREX-S."), "wrex_enable_bambu_lan", _L("(Requires restart)")));
 
     //// ONLINE > Update & sync
     g_sizer->Add(create_item_title(_L("Update & sync")), 1, wxEXPAND);
@@ -2254,7 +2260,7 @@ void PreferencesDialog::create_items()
         {_L("Filament & Color"), _L("Color only")});
     g_sizer->Add(item_filament_sync_mode);
 
-    auto item_system_sync      = create_item_checkbox(_L("Update built-in presets automatically."), "", "sync_system_preset");
+    auto item_system_sync = create_item_checkbox(_L("Allow automatic vendor preset and resource updates"), _L("Allow upstream background downloads of vendor profiles and resources independently of cloud sign-in. The startup policy applies when you reopen WREX-S."), "wrex_background_preset_updates");
     g_sizer->Add(item_system_sync);
 
     auto item_token_storage    = create_item_checkbox(_L("Use encrypted file for token storage"),

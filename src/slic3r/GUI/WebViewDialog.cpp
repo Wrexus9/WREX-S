@@ -456,7 +456,7 @@ void WebViewPanel::apply_cloud_layout(bool cloud_on)
 
 void WebViewPanel::load_cloud_url(const wxString& url)
 {
-    if (url.empty())
+    if (!wxGetApp().app_config || !wxGetApp().app_config->is_cloud_provider_active(ORCA_CLOUD_PROVIDER) || url.empty())
         return;
     // Track the origin of whatever the pane is told to load (Start URL, Complete URL, sign-out or
     // the plain cloud fallback), so navigation policy has the right origin from the first load on.
@@ -544,6 +544,8 @@ void WebViewPanel::cloud_signed_out(const wxString& signout_url)
 void WebViewPanel::set_cloud_mode(bool on, const wxString& url, const wxString& page_url)
 {
     if (on) {
+        if (!wxGetApp().app_config || !wxGetApp().app_config->is_cloud_provider_active(ORCA_CLOUD_PROVIDER))
+            return;
         // load_cloud_url records the origin from whatever it loads, including the plain cloud
         // fallback used when `url` is empty.
         if (!m_cloud_browser) {
@@ -788,7 +790,7 @@ void WebViewPanel::OnFreshLoginStatus(wxTimerEvent &event)
         auto* app_config = Slic3r::GUI::wxGetApp().app_config;
         if (app_config && app_config->get_stealth_mode()) return;
         Slic3r::GUI::wxGetApp().get_login_info(ORCA_CLOUD_PROVIDER);
-        if (app_config && app_config->has_cloud_provider(BBL_CLOUD_PROVIDER)) {
+        if (app_config && app_config->is_cloud_provider_active(BBL_CLOUD_PROVIDER)) {
             Slic3r::GUI::wxGetApp().get_login_info(BBL_CLOUD_PROVIDER);
         }
     }
@@ -894,7 +896,7 @@ void WebViewPanel::SendCloudProvidersInfo()
     json provider_array = json::array();
 
     if (!app_config->get_hide_login_side_panel()) {
-        auto providers = app_config->get_cloud_providers();
+        const auto& providers = app_config->active_cloud_providers();
         for (const auto& p : providers) {
             provider_array.push_back(p);
         }

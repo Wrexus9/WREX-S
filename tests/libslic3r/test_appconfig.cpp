@@ -332,8 +332,10 @@ TEST_CASE("A backup without the checksum line is not restored", "[AppConfig][Reg
 }
 #endif
 
-TEST_CASE("Signing in releases the pre-wizard stealth default", "[AppConfig]") {
+TEST_CASE("Signing in releases the pre-wizard stealth default for an enabled provider", "[AppConfig]") {
     AppConfig config;
+    config.add_cloud_provider("orca");
+    config.initialize_wrex_cloud_policy();
     CHECK(config.get_stealth_mode());
 
     config.set_cloud_logged_in(true);
@@ -342,8 +344,61 @@ TEST_CASE("Signing in releases the pre-wizard stealth default", "[AppConfig]") {
 
 TEST_CASE("The Stealth mode setting stays on after sign-in", "[AppConfig]") {
     AppConfig config;
+    config.add_cloud_provider("orca");
+    config.initialize_wrex_cloud_policy();
     config.set("app", "stealth_mode", true);
     config.set_cloud_logged_in(true);
 
     CHECK(config.get_stealth_mode());
+}
+
+TEST_CASE("WREX local-only startup ignores legacy provider and networking settings", "[AppConfig][WrexCloud]")
+{
+    AppConfig config;
+    config.set("cloud_providers", "orca;bbl");
+    config.set_bool("installed_networking", true);
+    config.set_bool("stealth_mode", false);
+    config.initialize_wrex_cloud_policy();
+    CHECK(config.get_cloud_providers().empty());
+    CHECK(config.active_cloud_providers().empty());
+    CHECK_FALSE(config.is_bambu_lan_active());
+    CHECK_FALSE(config.get_bool("wrex_background_preset_updates"));
+    config.set_cloud_logged_in(true);
+    CHECK(config.get_stealth_mode());
+}
+
+TEST_CASE("WREX cloud providers require independent opt-in at startup", "[AppConfig][WrexCloud]")
+{
+    AppConfig config;
+    config.add_cloud_provider("bbl");
+    config.initialize_wrex_cloud_policy();
+    CHECK(config.is_cloud_provider_active("bbl"));
+    CHECK_FALSE(config.is_cloud_provider_active("orca"));
+    CHECK_FALSE(config.is_bambu_lan_active());
+
+    // Preference edits do not hot-load or hot-unload any provider.
+    config.add_cloud_provider("orca");
+    config.remove_cloud_provider("bbl");
+    config.initialize_wrex_cloud_policy();
+    CHECK(config.has_cloud_provider("orca"));
+    CHECK_FALSE(config.has_cloud_provider("bbl"));
+    CHECK_FALSE(config.is_cloud_provider_active("orca"));
+    CHECK(config.is_cloud_provider_active("bbl"));
+
+    AppConfig next_session;
+    next_session.set_cloud_providers(config.get_cloud_providers());
+    next_session.initialize_wrex_cloud_policy();
+    CHECK(next_session.is_cloud_provider_active("orca"));
+    CHECK_FALSE(next_session.is_cloud_provider_active("bbl"));
+    next_session.remove_cloud_provider("orca");
+    CHECK(next_session.get_cloud_providers().empty());
+}
+
+TEST_CASE("WREX Bambu LAN permission does not enable cloud providers", "[AppConfig][WrexCloud]")
+{
+    AppConfig config;
+    config.set_bool("wrex_enable_bambu_lan", true);
+    config.initialize_wrex_cloud_policy();
+    CHECK(config.is_bambu_lan_active());
+    CHECK(config.active_cloud_providers().empty());
 }

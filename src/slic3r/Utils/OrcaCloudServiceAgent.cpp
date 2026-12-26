@@ -121,7 +121,7 @@ constexpr const char* CONFIG_ORCA_AUTH_URL  = "orca_auth_url";
 constexpr const char* CONFIG_ORCA_CLOUD_URL = "orca_cloud_url";
 constexpr const char* CONFIG_ORCA_PUB_KEY   = "orca_pub_key";
 
-constexpr const char* SECRET_STORE_SERVICE = "OrcaSlicer/Auth";
+constexpr const char* SECRET_STORE_SERVICE = "WREX-S/Auth";
 constexpr const char* SECRET_STORE_USER    = "orca_refresh_token";
 constexpr std::chrono::seconds TOKEN_REFRESH_SKEW{900}; // 15 minutes
 
@@ -2676,7 +2676,7 @@ void OrcaCloudServiceAgent::compute_fallback_path()
     // set_config_dir(); when it is left empty, file persistence is skipped.
     if (wxTheApp == nullptr)
         return;
-    wxFileName fallback(wxStandardPaths::Get().GetUserDataDir(), "orca_refresh_token.sec");
+    wxFileName fallback(wxStandardPaths::Get().GetUserDataDir(), "wrex_orca_refresh_token.sec");
     fallback.MakeAbsolute();
     secret_fallback_path = fallback.GetFullPath().ToStdString();
 }
@@ -3974,7 +3974,7 @@ std::string OrcaCloudServiceAgent::token_lock_path() const
 {
     if (config_dir.empty())
         return {};
-    wxFileName lock(wxString::FromUTF8(config_dir.c_str()), "orca_refresh_token.lock");
+    wxFileName lock(wxString::FromUTF8(config_dir.c_str()), "wrex_orca_refresh_token.lock");
     lock.MakeAbsolute();
     return lock.GetFullPath().ToStdString();
 }

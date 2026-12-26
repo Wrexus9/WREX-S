@@ -118,6 +118,21 @@ TEST_CASE("Plugin audit denies host-managed filenames anywhere", "[audit]")
         CHECK(mgr.is_denied_filename(fs::path("ORCA_REFRESH_TOKEN.SEC")));
     }
 
+    SECTION("WREX-S protects legacy and current credentials, locks and data-root identity")
+    {
+        for (const auto* name : {"orca_refresh_token.sec", "orca_refresh_token.lock",
+                                 "wrex_orca_refresh_token.sec", "wrex_orca_refresh_token.lock",
+                                 "wrex_orca_refresh_token_v1.sec", "wrex_orca_refresh_token_v1.lock",
+                                 ".wrex-s-data-v1"}) {
+            CHECK(mgr.is_denied_filename(fs::path(name)));
+            CHECK(mgr.is_denied_filename(fs::path("/some/plugin/dir") / (std::string(name) + ".tmp")));
+            CHECK(mgr.is_denied_filename(fs::path(std::string(name) + ":stream")));
+        }
+        CHECK(mgr.is_denied_filename(fs::path("WREX_ORCA_REFRESH_TOKEN_V1.SEC")));
+        CHECK(mgr.is_denied_filename(fs::path("WREX_ORCA_REFRESH_TOKEN_V1.LOCK")));
+        CHECK_FALSE(mgr.is_denied_filename(fs::path("wrex_orca_refresh_token_notes.txt")));
+    }
+
     SECTION("an unrelated name that merely shares a stem is not denied")
     {
         // The prefix is the full registered name ("OrcaSlicer.conf"), not the stem "OrcaSlicer",

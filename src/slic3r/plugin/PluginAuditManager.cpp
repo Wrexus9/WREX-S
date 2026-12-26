@@ -717,7 +717,16 @@ std::vector<std::string> PluginAuditManager::default_denied_filenames()
         GCODEVIEWER_APP_KEY ".conf",
         SLIC3R_APP_KEY ".ini",
         GCODEVIEWER_APP_KEY ".ini",
+        // E3 isolates credentials by root, but legacy files must remain protected
+        // if a plugin is granted a directory containing them. Never read, migrate
+        // or delete those files just to enforce the name-based deny.
         secret_constants::USER_SECRET_FILENAME,
+        "orca_refresh_token.sec",
+        "orca_refresh_token.lock",
+        "wrex_orca_refresh_token.sec",
+        "wrex_orca_refresh_token.lock",
+        "wrex_orca_refresh_token_v1.lock",
+        ".wrex-s-data-v1",
         ".install_state.json",
     };
 }

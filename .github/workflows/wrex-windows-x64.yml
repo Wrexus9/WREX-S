@@ -1,0 +1,221 @@
+# WREX-S Windows x64 developer build.
+# The first build uses develop at the unmodified v2.5.4 source baseline plus this workflow.
+# Manual-only: no automatic releases, signing, cloud credentials or printer communication.
+name: WREX-S Windows x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wrex-s-windows-x64-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  WREX_UPSTREAM_BASELINE: 74449c731fb5ebcbb13dd950aa2016feef83a76c
+  WREX_CMAKE_VERSION: '4.3.0'
+  WREX_NINJA_VERSION: '1.13.1'
+
+jobs:
+  dependencies:
+    name: Windows x64 dependencies
+    runs-on: windows-latest
+    timeout-minutes: 350
+    outputs:
+      deps-key: ${{ steps.cache-key.outputs.key }}
+      image-version: ${{ steps.cache-key.outputs.image }}
+    steps:
+      - name: Checkout exact requested revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          lfs: false
+          persist-credentials: false
+
+      - name: Test upstream Windows build script
+        shell: powershell
+        run: .\scripts\test_build_win.ps1
+
+      - name: Test upstream preset pruning
+        shell: powershell
+        run: .\scripts\test_prune_cached_presets.ps1
+
+      - name: Test upstream exception diagnostics
+        shell: powershell
+        run: .\scripts\test_check_exception_throw_info.ps1
+
+      - name: Set dependency cache identity
+        id: cache-key
+        env:
+          DEPENDENCY_HASH: ${{ hashFiles('deps/**', 'deps_src/**', 'build_win.bat') }}
+        shell: pwsh
+        run: |
+          if (-not $env:ImageVersion -or -not $env:DEPENDENCY_HASH) {
+            throw 'Missing runner image version or dependency source hash.'
+          }
+          $key = "wrex-s-deps-x64-clang-ninja-$env:ImageVersion-cmake-$env:WREX_CMAKE_VERSION-ninja-$env:WREX_NINJA_VERSION-$env:DEPENDENCY_HASH"
+          "key=$key" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          "image=$env:ImageVersion" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      - name: Restore built dependencies
+        id: deps-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: deps/build/OrcaSlicer_dep
+          key: ${{ steps.cache-key.outputs.key }}
+
+      - name: Set up CMake and Ninja
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: lukka/get-cmake@bfa51c43844b33e09e8759b33b95d6b66f879944 # pinned upstream action
+        with:
+          cmakeVersion: ${{ env.WREX_CMAKE_VERSION }}
+          ninjaVersion: ${{ env.WREX_NINJA_VERSION }}
+
+      - name: Set up Visual Studio build tools
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
+
+      - name: Build dependencies using upstream script
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          choco install strawberryperl -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'Strawberry Perl installation failed.' }
+          if (Test-Path 'C:\Strawberry\perl\bin\perl.exe') {
+            $env:PATH = "C:\Strawberry\perl\bin;$env:PATH"
+          }
+          cmake --version
+          ninja --version
+          $deps = (Join-Path $env:GITHUB_WORKSPACE 'deps/build').Replace('\', '/')
+          .\build_win.bat -d --arch x64 --deps-dir $deps -l -x
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency build failed.' }
+
+      - name: Verify dependency install prefix
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'deps/build/OrcaSlicer_dep/usr/local')) {
+            throw 'Dependency install prefix is missing.'
+          }
+
+      - name: Save compiled dependencies
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: deps/build/OrcaSlicer_dep
+          key: ${{ steps.cache-key.outputs.key }}
+
+  build:
+    name: Windows x64 Release and tests
+    needs: dependencies
+    runs-on: windows-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout exact requested revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          lfs: false
+          persist-credentials: false
+
+      - name: Verify runner image matches dependency build
+        shell: pwsh
+        env:
+          DEPS_IMAGE: ${{ needs.dependencies.outputs.image-version }}
+        run: |
+          if ($env:ImageVersion -ne $env:DEPS_IMAGE) {
+            throw 'Runner image changed between jobs. Dispatch a new run to rebuild compatible dependencies.'
+          }
+
+      - name: Restore exact dependency cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: deps/build/OrcaSlicer_dep
+          key: ${{ needs.dependencies.outputs.deps-key }}
+          fail-on-cache-miss: true
+
+      - name: Set up CMake and Ninja
+        uses: lukka/get-cmake@bfa51c43844b33e09e8759b33b95d6b66f879944
+        with:
+          cmakeVersion: ${{ env.WREX_CMAKE_VERSION }}
+          ninjaVersion: ${{ env.WREX_NINJA_VERSION }}
+
+      - name: Set up Visual Studio build tools
+        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57
+
+      - name: Build upstream slicer and unit tests
+        shell: pwsh
+        run: |
+          cmake --version
+          ninja --version
+          $deps = (Join-Path $env:GITHUB_WORKSPACE 'deps/build').Replace('\', '/')
+          .\build_win.bat -s --tests -i --arch x64 --config release --build-dir build --deps-dir $deps -l -x
+          if ($LASTEXITCODE -ne 0) { throw 'Slicer build failed.' }
+
+      - name: Run upstream unit tests
+        shell: bash
+        timeout-minutes: 30
+        run: scripts/run_unit_tests.sh build/tests Release
+
+      - name: Generate packaged system preset caches
+        shell: cmd
+        # Keep the checked-out profile JSONs for development. Prune only the
+        # installed portable package, as upstream does when packaging OPC files.
+        run: scripts\build_preset_cache.bat build build\OrcaSlicer\resources\profiles
+
+      - name: Check packaged CLI
+        shell: cmd
+        run: build\OrcaSlicer\orca-slicer.exe --help > cli-help.txt 2>&1
+
+      - name: Verify CLI and record build provenance
+        shell: pwsh
+        run: |
+          $helpText = Get-Content 'cli-help.txt' -Raw
+          foreach ($flag in '--datadir', '--export-3mf', '--load-filaments', '--load-settings', '--outdir', '--slice') {
+            if (-not $helpText.Contains($flag)) { throw "Packaged Orca CLI missing $flag." }
+          }
+          if (-not (Get-ChildItem 'build/OrcaSlicer/resources/profiles' -Filter '*.opc' -File)) {
+            throw 'Packaged vendor OPC profiles are missing.'
+          }
+          $source = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $source -ne $env:GITHUB_SHA) {
+            throw 'Checked-out revision does not match the workflow source revision.'
+          }
+          @(
+            'WREX-S experimental Windows x64 developer build (unsigned).'
+            "Source: https://github.com/$env:GITHUB_REPOSITORY/tree/$source"
+            "Source commit: $source"
+            "Initial upstream OrcaSlicer baseline: $env:WREX_UPSTREAM_BASELINE"
+            "Runner image: $env:ImageOS $env:ImageVersion"
+            "CMake: $env:WREX_CMAKE_VERSION; Ninja: $env:WREX_NINJA_VERSION"
+            'Configuration: Release; compiler: Visual Studio clang-cl; generator: Ninja Multi-Config'
+            'This is a test artifact, not an installer or permission to dispatch a print.'
+          ) | Set-Content 'build/OrcaSlicer/WREX-BUILD.txt' -Encoding utf8
+          Copy-Item 'LICENSE.txt' 'build/OrcaSlicer/WREX-LICENSE.txt'
+          Copy-Item 'cli-help.txt' 'build/OrcaSlicer/WREX-CLI-HELP.txt'
+          $root = (Resolve-Path 'build/OrcaSlicer').Path
+          Get-ChildItem $root -File -Recurse | Sort-Object FullName | ForEach-Object {
+            $relative = $_.FullName.Substring($root.Length + 1).Replace('\', '/')
+            '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $relative
+          } | Set-Content 'build/OrcaSlicer/WREX-SHA256.txt' -Encoding utf8
+
+      - name: Upload verified portable developer build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: WREX-S-Windows-x64-${{ github.sha }}
+          path: build/OrcaSlicer/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build and test diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: WREX-S-Windows-diagnostics-${{ github.sha }}
+          path: |
+            cli-help.txt
+            ctest_results.xml
+            build/CMakeCache.txt
+            build/CMakeFiles/CMakeConfigureLog.yaml
+            build/tests/Testing/Temporary/*.log
+          if-no-files-found: warn
+          retention-days: 14

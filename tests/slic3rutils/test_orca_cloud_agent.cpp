@@ -349,6 +349,28 @@ struct HealthCheckFixture
 
 } // namespace
 
+TEST_CASE("WREX-S Orca credential files are scoped to the selected root", "[OrcaCloudServiceAgent][WREX]")
+{
+    ScopedTemporaryDir alpha("wrex-secret-a");
+    ScopedTemporaryDir beta("wrex-secret-b");
+    auto first = make_file_backed_agent(alpha.path());
+    auto second = make_file_backed_agent(beta.path());
+    first->persist_user_secret("synthetic-token-a");
+    std::string secret;
+    REQUIRE(first->load_user_secret(secret));
+    CHECK(secret == "synthetic-token-a");
+    CHECK_FALSE(second->load_user_secret(secret));
+    fs::copy_file(secret_file(alpha.path()), secret_file(beta.path()));
+    CHECK_FALSE(second->load_user_secret(secret)); // copying bytes cannot reopen another root
+    second->persist_user_secret("synthetic-token-b");
+    REQUIRE(second->load_user_secret(secret));
+    CHECK(secret == "synthetic-token-b");
+    second->user_logout(false);
+    CHECK_FALSE(fs::exists(secret_file(beta.path())));
+    REQUIRE(first->load_user_secret(secret));
+    CHECK(secret == "synthetic-token-a");
+}
+
 TEST_CASE("Logging out removes the secret this instance saved", "[OrcaCloudServiceAgent]")
 {
     ScopedTemporaryDir dir("orca-secret");

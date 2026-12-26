@@ -1,4 +1,5 @@
 #include "Utils.hpp"
+#include "WrexDataIsolation.hpp"
 #include "Exception.hpp"
 #include "I18N.hpp"
 
@@ -368,6 +369,12 @@ void set_data_dir(const std::string &dir)
             BOOST_LOG_TRIVIAL(error) << "set_data_dir: failed to create data directory " << g_data_dir << ": " << ex.what();
         }
     }
+}
+
+void select_wrex_data_dir(const std::string &dir)
+{
+    const auto root = WrexDataIsolation::claim_root(std::filesystem::u8path(dir));
+    set_data_dir(root.u8string());
 }
 
 const std::string& data_dir()

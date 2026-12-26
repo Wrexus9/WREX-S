@@ -225,6 +225,34 @@ jobs:
           if result.returncode != 0:
               raise SystemExit(f"Packaged Orca CLI returned {result.returncode}; see cli-smoke/cli.log")
 
+          # E3: exercise the real packaged CLI against a synthetic stock directory.
+          # Never open an actual installed Orca configuration.
+          stock = work / "OrcaSlicer"
+          stock.mkdir()
+          sentinel = stock / "OrcaSlicer.conf"
+          sentinel.write_text("synthetic-stock-sentinel", encoding="utf-8")
+          blocked_args = args.copy()
+          blocked_args[2] = str(stock)
+          with (work / "isolation.log").open("wb") as log:
+              blocked = subprocess.run(blocked_args, cwd=exe.parent, stdout=log,
+                                       stderr=subprocess.STDOUT, timeout=30)
+          if blocked.returncode == 0 or list(stock.iterdir()) != [sentinel] or sentinel.read_text(encoding="utf-8") != "synthetic-stock-sentinel":
+              raise SystemExit("E3: stock data-root guard failed")
+          alias = work / "stock-junction"
+          subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(stock)],
+                         check=True, capture_output=True, timeout=20)
+          try:
+              blocked_args[2] = str(alias)
+              with (work / "isolation.log").open("ab") as log:
+                  blocked = subprocess.run(blocked_args, cwd=exe.parent, stdout=log,
+                                           stderr=subprocess.STDOUT, timeout=30)
+              if blocked.returncode == 0 or list(stock.iterdir()) != [sentinel]:
+                  raise SystemExit("E3: junction data-root guard failed")
+          finally:
+              alias.rmdir()
+          if not (data / ".wrex-s-data-v1").is_file():
+              raise SystemExit("E3: dedicated CLI root not marked")
+
           # Check the newly created archive, not stdout or a source-code flag list.
           with zipfile.ZipFile(out / "smoke.3mf") as archive:
               if archive.testzip() is not None:

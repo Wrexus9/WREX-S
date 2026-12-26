@@ -203,6 +203,8 @@ const std::string& custom_gcodes_dir();
 
 // Set a path with preset files.
 void set_data_dir(const std::string &path);
+// Entry-point only: validate and claim an independent WREX-S root before writes.
+void select_wrex_data_dir(const std::string &path);
 // Return a full path to the GUI resource files.
 const std::string& data_dir();
 #ifndef _WIN32

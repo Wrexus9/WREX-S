@@ -352,6 +352,8 @@ bool instance_check(int argc, char** argv, bool app_config_single_instance)
 	}
 #endif // _WIN32
 
+    // Namespace IPC and single-instance checks by app and selected root.
+    hashed_path = std::hash<std::string>{}("WREX-S:" + std::to_string(hashed_path) + ":" + data_dir());
 	std::string lock_name 	= std::to_string(hashed_path);
 	GUI::wxGetApp().set_instance_hash(hashed_path);
 	BOOST_LOG_TRIVIAL(debug) <<"full path: "<< lock_name;

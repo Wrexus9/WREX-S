@@ -66,7 +66,7 @@ namespace secret_constants {
     // Also seeded into PluginAuditManager's denied-filename registry (install_hook), which
     // additionally covers the ".tmp" staging file the token is written to before its atomic
     // rename, so plugins can read neither.
-    constexpr const char* USER_SECRET_FILENAME = "orca_refresh_token.sec";
+    constexpr const char* USER_SECRET_FILENAME = "wrex_orca_refresh_token_v1.sec";
 } // namespace secret_constants
 
 // ============================================================================
@@ -447,6 +447,8 @@ private:
     // Member variables - configuration
     std::string log_dir;
     std::string config_dir;
+    std::string config_scope_path;
+    std::string secret_service;
     std::string api_base_url;
     std::string auth_base_url;
     std::string cloud_base_url;

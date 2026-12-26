@@ -113,6 +113,7 @@
 #include "libslic3r/Format/OBJ.hpp"
 #include "libslic3r/Format/SL1.hpp"
 #include "libslic3r/Utils.hpp"
+#include "libslic3r/WrexDataIsolation.hpp"
 #include "libslic3r/Time.hpp"
 #include "libslic3r/Thread.hpp"
 #include "libslic3r/BlacklistedLibraryCheck.hpp"
@@ -1188,6 +1189,11 @@ static bool is_hypervisor_guest()
 static void apply_discrete_gpu_preference()
 {
     const std::string dir = data_dir().empty() ? default_data_dir() : data_dir();
+    try {
+        WrexDataIsolation::check_root(std::filesystem::u8path(dir));
+    } catch (const std::exception&) {
+        return; // GUI startup will report the rejected directory without reading it.
+    }
     if (!AppConfig::peek_bool(dir, "prefer_discrete_gpu"))
         return;
     // A DRI_PRIME already in the environment wins over the preference, whatever its value: one
@@ -1364,7 +1370,9 @@ int CLI::run(int argc, char **argv)
         return CLI_INVALID_PARAMS;
     }
     BOOST_LOG_TRIVIAL(info) << "finished setup params, argc="<< argc << std::endl;
-    std::string temp_path = per_user_temp_dir(wxFileName::GetTempDir().utf8_str().data(), per_user_temp_id());
+    const std::string temp_user = per_user_temp_id();
+    std::string temp_path = std::string(wxFileName::GetTempDir().utf8_str().data()) + "/wrex-s" +
+        (temp_user.empty() ? std::string{} : "_" + temp_user);
     // Some consumers write into the temp root directly, so create it up front.
     try {
         boost::filesystem::create_directories(temp_path);
@@ -8266,7 +8274,20 @@ bool CLI::setup(int argc, char **argv)
         for (const t_optiondef_map::value_type &optdef : *options)
             m_config.option(optdef.first, true);
 
-    set_data_dir(m_config.opt_string("datadir"));
+    try {
+        const std::string requested = m_config.opt_string("datadir");
+        if (requested.empty())
+            set_data_dir({});
+        else
+            select_wrex_data_dir(requested);
+    } catch (const std::exception &ex) {
+        boost::nowide::cerr << "WREX-S data directory rejected: " << ex.what() << std::endl;
+#if defined(_WIN32) && defined(SLIC3R_GUI)
+        if (m_actions.empty())
+            MessageBoxW(nullptr, boost::nowide::widen(ex.what()).c_str(), L"WREX-S data directory", MB_OK | MB_ICONERROR);
+#endif
+        return false;
+    }
     if (!data_dir().empty() && !boost::filesystem::exists(data_dir())) {
         boost::nowide::cerr << "Could not create data directory: " << data_dir() << std::endl;
         return false;

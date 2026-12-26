@@ -2736,7 +2736,7 @@ void GUI_App::init_app_config()
         // The same lookup the start-up code performs before GUI_App exists, so both read one file.
         const boost::filesystem::path data_dir_path(default_data_dir());
         // Do not migrate a stock OrcaSlicer profile or account into the WREX data directory.
-        set_data_dir(data_dir_path.string());
+        select_wrex_data_dir(data_dir_path.string());
         if (!boost::filesystem::exists(data_dir_path))
             boost::filesystem::create_directory(data_dir_path);
 #else
@@ -2753,13 +2753,13 @@ void GUI_App::init_app_config()
 #endif
         boost::filesystem::path app_data_dir_path = _app_folder / "wrex_data_dir";
         if (boost::filesystem::exists(app_data_dir_path)) {
-            set_data_dir(app_data_dir_path.string());
+            select_wrex_data_dir(app_data_dir_path.string());
         }
         else{
             std::string data_dir = wxStandardPaths::Get().GetUserDataDir().ToUTF8().data();
             //BBS create folder if not exists
             boost::filesystem::path data_dir_path(data_dir);
-            set_data_dir(data_dir);
+            select_wrex_data_dir(data_dir);
             if (!boost::filesystem::exists(data_dir_path)){
                 boost::filesystem::create_directory(data_dir_path);
             }
@@ -2778,6 +2778,13 @@ void GUI_App::init_app_config()
         m_datadir_redefined = true;
     }
 
+#ifdef _WIN32
+    // WebView2 reads this before environment creation. Override an inherited
+    // upstream value; never open stock Orca's embedded browser profile.
+    const auto webview_root = boost::filesystem::path(Slic3r::data_dir()) / "cache" / "wrex-webview2";
+    if (!SetEnvironmentVariableW(L"WEBVIEW2_USER_DATA_FOLDER", boost::nowide::widen(webview_root.string()).c_str()))
+        throw std::runtime_error("WREX-S could not isolate its WebView2 data directory.");
+#endif
     // start log here
     std::time_t       t        = std::time(0);
     std::tm *         now_time = std::localtime(&t);
@@ -3463,18 +3470,7 @@ bool GUI_App::on_init_inner()
 
     if (is_editor()) {
 #ifdef __WXMSW__
-        if (app_config->get("associate_3mf") == "true")
-            associate_files(L"3mf");
-        if (app_config->get("associate_stl") == "true")
-            associate_files(L"stl");
-        if (app_config->get("associate_step") == "true") {
-            associate_files(L"step");
-            associate_files(L"stp");
-        }
-        associate_url(L"orcaslicer");
-
-        if (app_config->get("associate_gcode") == "true")
-            associate_files(L"gcode");
+        // WREX-S developer builds leave all upstream shell associations unchanged.
 #endif // __WXMSW__
 
         preset_updater = new PresetUpdater();
@@ -9234,7 +9230,7 @@ void GUI_App::open_preferences(PreferencesTab tab, const std::string& highlight_
                     associate_files(L"step");
                     associate_files(L"stp");
                 }
-                associate_url(L"orcaslicer");
+                // WREX-S never registers the stock OrcaSlicer URL scheme.
             }
             else {
                 if (app_config->get("associate_gcode") == "true")
@@ -10294,193 +10290,33 @@ bool GUI_App::open_browser_with_warning_dialog(const wxString& url, int flags/* 
 // }
 
 
-#ifdef __WXMSW__
-static bool set_into_win_registry(HKEY hkeyHive, const wchar_t* pszVar, const wchar_t* pszValue)
+
+
+void GUI_App::associate_files(std::wstring /*extend*/)
 {
-    // see as reference: https://stackoverflow.com/questions/20245262/c-program-needs-an-file-association
-    wchar_t szValueCurrent[1000];
-    DWORD dwType;
-    DWORD dwSize = sizeof(szValueCurrent);
-
-    int iRC = ::RegGetValueW(hkeyHive, pszVar, nullptr, RRF_RT_ANY, &dwType, szValueCurrent, &dwSize);
-
-    bool bDidntExist = iRC == ERROR_FILE_NOT_FOUND;
-
-    if ((iRC != ERROR_SUCCESS) && !bDidntExist)
-        // an error occurred
-        return false;
-
-    if (!bDidntExist) {
-        if (dwType != REG_SZ)
-            // invalid type
-            return false;
-
-        if (::wcscmp(szValueCurrent, pszValue) == 0)
-            // value already set
-            return false;
-    }
-
-    DWORD dwDisposition;
-    HKEY hkey;
-    iRC = ::RegCreateKeyExW(hkeyHive, pszVar, 0, 0, 0, KEY_ALL_ACCESS, nullptr, &hkey, &dwDisposition);
-    bool ret = false;
-    if (iRC == ERROR_SUCCESS) {
-        iRC = ::RegSetValueExW(hkey, L"", 0, REG_SZ, (BYTE*)pszValue, (::wcslen(pszValue) + 1) * sizeof(wchar_t));
-        if (iRC == ERROR_SUCCESS)
-            ret = true;
-    }
-
-    RegCloseKey(hkey);
-    return ret;
+    // Developer builds deliberately leave all system-wide file associations untouched.
 }
 
-static bool del_win_registry(HKEY hkeyHive, const wchar_t *pszVar, const wchar_t *pszValue)
+void GUI_App::disassociate_files(std::wstring /*extend*/)
 {
-    wchar_t szValueCurrent[1000];
-    DWORD   dwType;
-    DWORD   dwSize = sizeof(szValueCurrent);
+    // Never remove another application's associations.
+}
 
-    int iRC = ::RegGetValueW(hkeyHive, pszVar, nullptr, RRF_RT_ANY, &dwType, szValueCurrent, &dwSize);
-
-    bool bDidntExist = iRC == ERROR_FILE_NOT_FOUND;
-
-    if ((iRC != ERROR_SUCCESS) && !bDidntExist)
-        return false;
-
-    if (!bDidntExist) {
-        iRC      = ::RegDeleteKeyExW(hkeyHive, pszVar, KEY_ALL_ACCESS, 0);
-        if (iRC == ERROR_SUCCESS) {
-            return true;
-        }
-    }
-
+bool GUI_App::check_url_association(std::wstring /*url_prefix*/, std::wstring& reg_bin)
+{
+    reg_bin.clear();
     return false;
 }
 
-#endif // __WXMSW__
-
-void GUI_App::associate_files(std::wstring extend)
+void GUI_App::associate_url(std::wstring /*url_prefix*/)
 {
-#ifdef WIN32
-    // MSIX: shell integration is declared in the package manifest; registry
-    // writes from a packaged process are virtualized and invisible to the shell.
-    if (is_running_in_msix())
-        return;
-    wchar_t app_path[MAX_PATH];
-    ::GetModuleFileNameW(nullptr, app_path, sizeof(app_path));
-
-    std::wstring prog_path = L"\"" + std::wstring(app_path) + L"\"";
-    std::wstring prog_id = L" Orca.Slicer.1";
-    std::wstring prog_desc = L"OrcaSlicer";
-    std::wstring prog_command = prog_path + L" \"%1\"";
-    std::wstring reg_base = L"Software\\Classes";
-    std::wstring reg_extension = reg_base + L"\\." + extend;
-    std::wstring reg_prog_id = reg_base + L"\\" + prog_id;
-    std::wstring reg_prog_id_command = reg_prog_id + L"\\Shell\\Open\\Command";
-
-    bool is_new = false;
-    is_new |= set_into_win_registry(HKEY_CURRENT_USER, reg_extension.c_str(), prog_id.c_str());
-    is_new |= set_into_win_registry(HKEY_CURRENT_USER, reg_prog_id.c_str(), prog_desc.c_str());
-    is_new |= set_into_win_registry(HKEY_CURRENT_USER, reg_prog_id_command.c_str(), prog_command.c_str());
-    if (is_new)
-        // notify Windows only when any of the values gets changed
-        ::SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-#endif // WIN32
+    // Never claim OrcaSlicer or other vendors' deep-link handlers.
 }
 
-void GUI_App::disassociate_files(std::wstring extend)
+void GUI_App::disassociate_url(std::wstring /*url_prefix*/)
 {
-#ifdef WIN32
-    if (is_running_in_msix())
-        return;
-    wchar_t app_path[MAX_PATH];
-    ::GetModuleFileNameW(nullptr, app_path, sizeof(app_path));
-
-    std::wstring prog_path = L"\"" + std::wstring(app_path) + L"\"";
-    std::wstring prog_id = L" Orca.Slicer.1";
-    std::wstring prog_desc = L"OrcaSlicer";
-    std::wstring prog_command = prog_path + L" \"%1\"";
-    std::wstring reg_base = L"Software\\Classes";
-    std::wstring reg_extension = reg_base + L"\\." + extend;
-    std::wstring reg_prog_id = reg_base + L"\\" + prog_id;
-    std::wstring reg_prog_id_command = reg_prog_id + L"\\Shell\\Open\\Command";
-
-    bool is_new = false;
-    is_new |= del_win_registry(HKEY_CURRENT_USER, reg_extension.c_str(), prog_id.c_str());
-
-    bool is_associate_3mf  = app_config->get("associate_3mf") == "true";
-    bool is_associate_stl  = app_config->get("associate_stl") == "true";
-    bool is_associate_step = app_config->get("associate_step") == "true";
-    if (!is_associate_3mf && !is_associate_stl && !is_associate_step)
-    {
-        is_new |= del_win_registry(HKEY_CURRENT_USER, reg_prog_id.c_str(), prog_desc.c_str());
-        is_new |= del_win_registry(HKEY_CURRENT_USER, reg_prog_id_command.c_str(), prog_command.c_str());
-    }
-
-    if (is_new)
-       ::SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-#endif // WIN32
+    // No shell changes in this developer build.
 }
-
-bool GUI_App::check_url_association(std::wstring url_prefix, std::wstring& reg_bin)
-{
-    reg_bin = L"";
-#ifdef WIN32
-    wxRegKey key_full(wxRegKey::HKCU, L"Software\\Classes\\" + url_prefix + L"\\shell\\open\\command");
-    if (!key_full.Exists()) {
-        return false;
-    }
-    wxString reg_value = key_full.QueryDefaultValue();
-    reg_bin = reg_value.ToStdWstring();
-
-    boost::filesystem::path binary_path(boost::filesystem::canonical(boost::dll::program_location()));
-    wxString key_string = "\"" + from_path(binary_path) + "\" \"%1\"";
-    return key_string == reg_value;
-#else
-    return false;
-#endif // WIN32
-}
-
-void GUI_App::associate_url(std::wstring url_prefix)
-{
-#ifdef WIN32
-    if (is_running_in_msix())
-        return;
-    boost::filesystem::path binary_path(boost::filesystem::canonical(boost::dll::program_location()));
-    wxString wbinary = from_path(binary_path);
-    BOOST_LOG_TRIVIAL(info) << "Downloader registration: Path of binary: " << wbinary.ToUTF8().data();
-
-    wxString key_string = "\"" + wbinary + "\" \"%1\"";
-
-    wxRegKey key_first(wxRegKey::HKCU, L"Software\\Classes\\" + url_prefix);
-    wxRegKey key_full(wxRegKey::HKCU, L"Software\\Classes\\" + url_prefix + L"\\shell\\open\\command");
-    if (!key_first.Exists()) {
-        key_first.Create(false);
-    }
-    key_first.SetValue("URL Protocol", "");
-
-    if (!key_full.Exists()) {
-        key_full.Create(false);
-    }
-    key_full = key_string;
-#elif defined(__linux__) && defined(SLIC3R_DESKTOP_INTEGRATION)
-    DesktopIntegrationDialog::perform_downloader_desktop_integration(into_u8(url_prefix));
-#endif // WIN32
-}
-
-void GUI_App::disassociate_url(std::wstring url_prefix)
-{
-#ifdef WIN32
-    if (is_running_in_msix())
-        return;
-    wxRegKey key_full(wxRegKey::HKCU, L"Software\\Classes\\" + url_prefix + L"\\shell\\open\\command");
-    if (!key_full.Exists()) {
-        return;
-    }
-    key_full = "";
-#endif // WIN32
-}
-
 
 void GUI_App::start_download(std::string url)
 {

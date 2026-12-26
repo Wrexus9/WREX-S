@@ -121,7 +121,6 @@ constexpr const char* CONFIG_ORCA_AUTH_URL  = "orca_auth_url";
 constexpr const char* CONFIG_ORCA_CLOUD_URL = "orca_cloud_url";
 constexpr const char* CONFIG_ORCA_PUB_KEY   = "orca_pub_key";
 
-constexpr const char* SECRET_STORE_SERVICE = "WREX-S/Auth";
 constexpr const char* SECRET_STORE_USER    = "orca_refresh_token";
 constexpr std::chrono::seconds TOKEN_REFRESH_SKEW{900}; // 15 minutes
 
@@ -335,13 +334,13 @@ std::string os_machine_id()
     return wxGetHostName().ToStdString();
 }
 
-std::string get_encryption_key()
+std::string get_encryption_key(const std::string& scope)
 {
     // Bind the encryption key to both the machine and the OS user. A data_dir
     // copied to another machine changes the machine half; a data_dir shared
     // between OS users on the same machine changes the user half. Either
     // difference makes the stored token fail to decrypt and forces a sign-in.
-    return os_machine_id() + ":" + wxGetUserId().ToStdString();
+    return os_machine_id() + ":" + wxGetUserId().ToStdString() + ":" + scope;
 }
 
 std::vector<unsigned char> sha256_bytes(const std::string& input)
@@ -617,10 +616,30 @@ int OrcaCloudServiceAgent::init_log() { return BAMBU_NETWORK_SUCCESS; }
 
 int OrcaCloudServiceAgent::set_config_dir(std::string cfg_dir)
 {
-    config_dir = cfg_dir;
-    wxFileName fallback(wxString::FromUTF8(cfg_dir.c_str()), secret_constants::USER_SECRET_FILENAME);
-    fallback.MakeAbsolute();
-    secret_fallback_path = fallback.GetFullPath().ToStdString();
+    if (cfg_dir.empty())
+        return BAMBU_NETWORK_ERR_INVALID_RESULT;
+    // Config directory is selected by WREX-S before agent construction.
+    // Do not share keychain entries with stock Orca or another portable root.
+    wxFileName root = wxFileName::DirName(wxString::FromUTF8(cfg_dir.c_str()));
+    root.MakeAbsolute();
+    std::string normalized = root.GetPath().ToUTF8().data();
+#ifdef _WIN32
+    for (auto& ch : normalized)
+        if (ch >= 'A' && ch <= 'Z')
+            ch = char(ch - 'A' + 'a');
+#endif
+    if (!config_dir.empty() && config_scope_path != normalized)
+        return BAMBU_NETWORK_ERR_INVALID_RESULT;
+    config_dir = root.GetPath().ToUTF8().data();
+    config_scope_path = normalized;
+    secret_service = "WREX-S/Orca/v1/";
+    static constexpr char hex[] = "0123456789abcdef";
+    for (auto byte : sha256_bytes(normalized)) {
+        secret_service.push_back(hex[byte >> 4]);
+        secret_service.push_back(hex[byte & 0x0f]);
+    }
+    wxFileName fallback(root.GetPath(), secret_constants::USER_SECRET_FILENAME);
+    secret_fallback_path = fallback.GetFullPath().ToUTF8().data();
     return BAMBU_NETWORK_SUCCESS;
 }
 
@@ -1679,6 +1698,8 @@ void OrcaCloudServiceAgent::update_redirect_uri()
 
 void OrcaCloudServiceAgent::persist_user_secret(const std::string& secret)
 {
+    if (secret_service.empty())
+        return; // Never use a global/default credential namespace.
     if (secret.empty()) {
         clear_user_secret();
         return;
@@ -1688,7 +1709,7 @@ void OrcaCloudServiceAgent::persist_user_secret(const std::string& secret)
 
     if (m_use_encrypted_token_file) {
         // Use encrypted file only
-        auto key = sha256_bytes(get_encryption_key());
+        auto key = sha256_bytes(get_encryption_key(secret_service));
         if (key.empty()) {
             BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: cannot derive key for user secret file storage";
             return;
@@ -1725,7 +1746,7 @@ void OrcaCloudServiceAgent::persist_user_secret(const std::string& secret)
         wxSecretStore store = wxSecretStore::GetDefault();
         if (store.IsOk()) {
             wxSecretValue secret_value(wxString::FromUTF8(secret.c_str()));
-            if (store.Save(SECRET_STORE_SERVICE, SECRET_STORE_USER, secret_value)) {
+            if (store.Save(wxString::FromUTF8(secret_service.c_str()), SECRET_STORE_USER, secret_value)) {
                 stored = true;
             } else {
                 BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: System Keychain save failed";
@@ -1743,6 +1764,8 @@ void OrcaCloudServiceAgent::persist_user_secret(const std::string& secret)
 bool OrcaCloudServiceAgent::load_user_secret(std::string& out_secret)
 {
     out_secret.clear();
+    if (secret_service.empty())
+        return false;
 
     if (m_use_encrypted_token_file) {
         // Load from encrypted file only
@@ -1750,7 +1773,7 @@ bool OrcaCloudServiceAgent::load_user_secret(std::string& out_secret)
         if (wxFileExists(wxString::FromUTF8(secret_fallback_path.c_str()))) {
             std::ifstream ifs(secret_fallback_path, std::ios::binary);
             std::string payload((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            auto key = sha256_bytes(get_encryption_key());
+            auto key = sha256_bytes(get_encryption_key(secret_service));
             std::string plain;
             if (!key.empty()) {
                 std::string encoded_payload = payload;
@@ -1792,7 +1815,7 @@ bool OrcaCloudServiceAgent::load_user_secret(std::string& out_secret)
         if (store.IsOk()) {
             wxString username;
             wxSecretValue secret;
-            if (store.Load(SECRET_STORE_SERVICE, username, secret) && secret.IsOk()) {
+            if (store.Load(wxString::FromUTF8(secret_service.c_str()), username, secret) && secret.IsOk()) {
                 out_secret.assign(static_cast<const char*>(secret.GetData()), secret.GetSize());
                 if (!out_secret.empty()) {
                     secret_stored = true;
@@ -1807,6 +1830,8 @@ bool OrcaCloudServiceAgent::load_user_secret(std::string& out_secret)
 
 void OrcaCloudServiceAgent::clear_user_secret(bool all_backends)
 {
+    if (secret_service.empty())
+        return;
     // Nothing this process loaded or saved: leave the store alone. Deleting would only cost a
     // keychain round trip (or a hang while the keychain is unresponsive) and could remove a
     // login another instance just saved.
@@ -1817,7 +1842,7 @@ void OrcaCloudServiceAgent::clear_user_secret(bool all_backends)
     if (all_backends || !m_use_encrypted_token_file) {
         wxSecretStore store = wxSecretStore::GetDefault();
         if (store.IsOk()) {
-            store.Delete(SECRET_STORE_SERVICE);
+            store.Delete(wxString::FromUTF8(secret_service.c_str()));
         }
     }
 
@@ -2667,18 +2692,8 @@ bool OrcaCloudServiceAgent::http_post_auth(const std::string& path,
 
 void OrcaCloudServiceAgent::compute_fallback_path()
 {
-    if (!secret_fallback_path.empty())
-        return;
-    // wxStandardPaths::GetUserDataDir() resolves the app data directory via
-    // wxAppConsoleBase::GetAppName(), which dereferences wxTheApp. In headless
-    // contexts (CLI, unit tests) there is no wxApp, so guard the call to avoid a
-    // null dereference. The path can still be provided explicitly through
-    // set_config_dir(); when it is left empty, file persistence is skipped.
-    if (wxTheApp == nullptr)
-        return;
-    wxFileName fallback(wxStandardPaths::Get().GetUserDataDir(), "wrex_orca_refresh_token.sec");
-    fallback.MakeAbsolute();
-    secret_fallback_path = fallback.GetFullPath().ToStdString();
+    // set_config_dir() supplies the only permitted path. In particular,
+    // never fall back to a stock or globally shared wxStandardPaths location.
 }
 
 // ============================================================================
@@ -3974,7 +3989,7 @@ std::string OrcaCloudServiceAgent::token_lock_path() const
 {
     if (config_dir.empty())
         return {};
-    wxFileName lock(wxString::FromUTF8(config_dir.c_str()), "wrex_orca_refresh_token.lock");
+    wxFileName lock(wxString::FromUTF8(config_dir.c_str()), "wrex_orca_refresh_token_v1.lock");
     lock.MakeAbsolute();
     return lock.GetFullPath().ToStdString();
 }

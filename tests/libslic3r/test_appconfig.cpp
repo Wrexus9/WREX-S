@@ -3,6 +3,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include "libslic3r/AppConfig.hpp"
+#include "libslic3r/WrexDataIsolation.hpp"
 #include "libslic3r/Thread.hpp"
 #include "../slic3rutils/plugin_test_utils.hpp"
 #include "test_utils.hpp"
@@ -401,4 +402,52 @@ TEST_CASE("WREX Bambu LAN permission does not enable cloud providers", "[AppConf
     config.initialize_wrex_cloud_policy();
     CHECK(config.is_bambu_lan_active());
     CHECK(config.active_cloud_providers().empty());
+}
+
+TEST_CASE("WREX-S roots cannot reuse stock data or aliased profile trees", "[AppConfig][WREX]")
+{
+    namespace iso = Slic3r::WrexDataIsolation;
+    namespace fs = std::filesystem;
+    ScopedTemporaryDir tmp("wrex-root");
+    const auto base = fs::u8path(tmp.path().string());
+    const auto stock = base / "OrcaSlicer";
+    fs::create_directories(stock / "user");
+    std::ofstream(stock / "OrcaSlicer.conf") << "stock-sentinel";
+    CHECK_THROWS(iso::claim_root(stock));
+    CHECK_THROWS(iso::claim_root(stock / "subdirectory"));
+    CHECK_FALSE(fs::exists(stock / iso::root_marker));
+    CHECK_FALSE(fs::exists(stock / "subdirectory"));
+
+    const auto relocated = base / "existing-other-profile";
+    fs::create_directories(relocated);
+    std::ofstream(relocated / "OrcaSlicer.conf") << "stock-sentinel";
+    CHECK_THROWS(iso::claim_root(relocated));
+    CHECK_THROWS(iso::claim_root(relocated / "child"));
+    CHECK_FALSE(fs::exists(relocated / "child"));
+
+    const auto portable = base / "wrex_data_dir";
+    REQUIRE(iso::claim_root(portable) == fs::weakly_canonical(portable));
+    CHECK(fs::exists(portable / iso::root_marker));
+    std::ofstream(portable / "OrcaSlicer.conf") << "independent-wrex-config";
+    CHECK_NOTHROW(iso::claim_root(portable));
+
+    const auto staged = base / "slice-job-data";
+    fs::create_directories(staged / "user" / "default");
+    fs::create_directories(staged / "system");
+    CHECK_NOTHROW(iso::claim_root(staged));
+    CHECK(fs::exists(staged / iso::root_marker));
+
+    const auto alias = base / "alias";
+    std::error_code ec;
+    fs::create_directory_symlink(stock, alias, ec);
+    if (!ec) {
+        CHECK_THROWS(iso::claim_root(alias));
+        fs::create_directory_symlink(stock / "user", portable / "user", ec);
+        if (!ec)
+            CHECK_THROWS(iso::claim_root(portable));
+    }
+    std::ifstream input(stock / "OrcaSlicer.conf");
+    std::string sentinel;
+    std::getline(input, sentinel);
+    CHECK(sentinel == "stock-sentinel");
 }

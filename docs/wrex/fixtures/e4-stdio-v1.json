@@ -1,0 +1,339 @@
+{
+  "handshake_shutdown": {
+    "requests": [
+      {
+        "version": 1,
+        "id": 1,
+        "op": "hello",
+        "args": {}
+      },
+      {
+        "version": 1,
+        "id": 2,
+        "op": "shutdown",
+        "args": {}
+      }
+    ],
+    "replies": [
+      {
+        "version": 1,
+        "id": 1,
+        "ok": true,
+        "result": {
+          "protocol": 1,
+          "mode": "read_only",
+          "providers": [
+            "moonraker",
+            "flashforge"
+          ],
+          "operations": [
+            "hello",
+            "open",
+            "poll",
+            "close",
+            "shutdown"
+          ],
+          "requiresOperatorHandoff": true
+        }
+      },
+      {
+        "version": 1,
+        "id": 2,
+        "ok": true,
+        "result": {
+          "stopped": true
+        }
+      }
+    ]
+  },
+  "version_and_handshake": {
+    "requests": [
+      {
+        "version": 2,
+        "id": 1,
+        "op": "hello",
+        "args": {}
+      },
+      {
+        "version": 1,
+        "id": 2,
+        "op": "poll",
+        "args": {
+          "sessionId": "invalid"
+        }
+      },
+      {
+        "version": 1,
+        "id": 3,
+        "op": "hello",
+        "args": {}
+      },
+      {
+        "version": 1,
+        "id": 4,
+        "op": "shutdown",
+        "args": {}
+      }
+    ],
+    "replies": [
+      {
+        "version": 1,
+        "id": 1,
+        "ok": false,
+        "error": "unsupported_version"
+      },
+      {
+        "version": 1,
+        "id": 2,
+        "ok": false,
+        "error": "handshake_required"
+      },
+      {
+        "version": 1,
+        "id": 3,
+        "ok": true,
+        "result": {
+          "protocol": 1,
+          "mode": "read_only",
+          "providers": [
+            "moonraker",
+            "flashforge"
+          ],
+          "operations": [
+            "hello",
+            "open",
+            "poll",
+            "close",
+            "shutdown"
+          ],
+          "requiresOperatorHandoff": true
+        }
+      },
+      {
+        "version": 1,
+        "id": 4,
+        "ok": true,
+        "result": {
+          "stopped": true
+        }
+      }
+    ]
+  },
+  "write_operations_unavailable": {
+    "requests": [
+      {
+        "version": 1,
+        "id": 1,
+        "op": "hello",
+        "args": {}
+      },
+      {
+        "version": 1,
+        "id": 2,
+        "op": "start",
+        "args": {}
+      },
+      {
+        "version": 1,
+        "id": 3,
+        "op": "transfer",
+        "args": {}
+      },
+      {
+        "version": 1,
+        "id": 4,
+        "op": "gcode",
+        "args": {}
+      },
+      {
+        "version": 1,
+        "id": 5,
+        "op": "shutdown",
+        "args": {}
+      }
+    ],
+    "replies": [
+      {
+        "version": 1,
+        "id": 1,
+        "ok": true,
+        "result": {
+          "protocol": 1,
+          "mode": "read_only",
+          "providers": [
+            "moonraker",
+            "flashforge"
+          ],
+          "operations": [
+            "hello",
+            "open",
+            "poll",
+            "close",
+            "shutdown"
+          ],
+          "requiresOperatorHandoff": true
+        }
+      },
+      {
+        "version": 1,
+        "id": 2,
+        "ok": false,
+        "error": "unsupported_operation"
+      },
+      {
+        "version": 1,
+        "id": 3,
+        "ok": false,
+        "error": "unsupported_operation"
+      },
+      {
+        "version": 1,
+        "id": 4,
+        "ok": false,
+        "error": "unsupported_operation"
+      },
+      {
+        "version": 1,
+        "id": 5,
+        "ok": true,
+        "result": {
+          "stopped": true
+        }
+      }
+    ]
+  },
+  "stale_session_and_request_ids": {
+    "requests": [
+      {
+        "version": 1,
+        "id": 1,
+        "op": "hello",
+        "args": {}
+      },
+      {
+        "version": 1,
+        "id": 2,
+        "op": "poll",
+        "args": {
+          "sessionId": "invalid"
+        }
+      },
+      {
+        "version": 1,
+        "id": 2,
+        "op": "shutdown",
+        "args": {}
+      },
+      {
+        "version": 1,
+        "id": 3,
+        "op": "shutdown",
+        "args": {}
+      }
+    ],
+    "replies": [
+      {
+        "version": 1,
+        "id": 1,
+        "ok": true,
+        "result": {
+          "protocol": 1,
+          "mode": "read_only",
+          "providers": [
+            "moonraker",
+            "flashforge"
+          ],
+          "operations": [
+            "hello",
+            "open",
+            "poll",
+            "close",
+            "shutdown"
+          ],
+          "requiresOperatorHandoff": true
+        }
+      },
+      {
+        "version": 1,
+        "id": 2,
+        "ok": false,
+        "error": "invalid_session"
+      },
+      {
+        "version": 1,
+        "id": null,
+        "ok": false,
+        "error": "invalid_request_id"
+      },
+      {
+        "version": 1,
+        "id": 3,
+        "ok": true,
+        "result": {
+          "stopped": true
+        }
+      }
+    ]
+  },
+  "unknown_fields": {
+    "requests": [
+      {
+        "version": 1,
+        "id": 1,
+        "op": "hello",
+        "args": {
+          "extra": true
+        }
+      },
+      {
+        "version": 1,
+        "id": 2,
+        "op": "hello",
+        "args": {}
+      },
+      {
+        "version": 1,
+        "id": 3,
+        "op": "shutdown",
+        "args": {}
+      }
+    ],
+    "replies": [
+      {
+        "version": 1,
+        "id": 1,
+        "ok": false,
+        "error": "invalid_request"
+      },
+      {
+        "version": 1,
+        "id": 2,
+        "ok": true,
+        "result": {
+          "protocol": 1,
+          "mode": "read_only",
+          "providers": [
+            "moonraker",
+            "flashforge"
+          ],
+          "operations": [
+            "hello",
+            "open",
+            "poll",
+            "close",
+            "shutdown"
+          ],
+          "requiresOperatorHandoff": true
+        }
+      },
+      {
+        "version": 1,
+        "id": 3,
+        "ok": true,
+        "result": {
+          "stopped": true
+        }
+      }
+    ]
+  }
+}

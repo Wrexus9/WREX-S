@@ -24,7 +24,7 @@ if ($executables.Count -ne 1) {
 }
 $exe = $executables[0]
 $reported = & $exe.FullName --version
-if ($LASTEXITCODE -ne 0 -or ($reported -join "\n") -notmatch ('(?m)^ccache version ' + [regex]::Escape($version) + '\s*$')) {
+if ($LASTEXITCODE -ne 0 -or (@($reported)[0]).Trim() -ne "ccache version $version") {
     throw "Unexpected ccache version: $reported"
 }
 $reported | Write-Host

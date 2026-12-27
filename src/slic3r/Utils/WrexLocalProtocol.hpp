@@ -35,7 +35,12 @@ inline bool integer_is(const Json& value, std::uint32_t expected)
     return value.is_number_integer() && value == expected;
 }
 
-inline Json reply(const std::string& frame, std::uint32_t id)
+// Only fixed, explicitly recognized error codes may leave the decoder.
+class ControlRejected : public std::runtime_error {
+public:
+    explicit ControlRejected(const std::string& code) : std::runtime_error(code) {}
+};
+inline Json reply(const std::string& frame, std::uint32_t id, std::uint32_t version = 1)
 {
     require(!frame.empty() && frame.size() <= max_frame && frame.back() == '\n' &&
             frame.find('\n') == frame.size() - 1);
@@ -49,8 +54,24 @@ inline Json reply(const std::string& frame, std::uint32_t id)
         return true;
     };
     const auto envelope = Json::parse(frame, callback);
+    if (version == 2 && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
+        integer_is(envelope.at("version"), 2) && integer_is(envelope.at("id"), id) &&
+        envelope.at("ok").is_boolean() && envelope.at("ok") == false) {
+        static const std::set<std::string> errors{"review_pending", "review_artifact", "review_unreachable",
+            "review_not_ready", "review_firmware", "review_fault_unknown", "review_fault", "review_klipper",
+            "review_catalog", "connection_rejected", "review_or_operation_rejected", "transfer_unconfirmed"};
+        if (envelope.at("error").is_string()) {
+            const auto code = envelope.at("error").get<std::string>();
+            bool slot_error = false;
+            for (int slot = 1; slot <= 4; ++slot)
+                for (const auto* suffix : {"absent", "material", "color", "changed"})
+                    slot_error |= code == "review_slot_" + std::to_string(slot) + "_" + suffix;
+            if (errors.count(code) || slot_error) throw ControlRejected(code);
+        }
+        throw ControlRejected("bridge_failure");
+    }
     require(exact_keys(envelope, {"version", "id", "ok", "result"}) &&
-            integer_is(envelope.at("version"), 1) && integer_is(envelope.at("id"), id) &&
+            integer_is(envelope.at("version"), version) && integer_is(envelope.at("id"), id) &&
             envelope.at("ok").is_boolean() && envelope.at("ok") == true &&
             envelope.at("result").is_object());
     return envelope.at("result");
@@ -93,6 +114,103 @@ inline bool bounded_text(const Json& value, std::size_t max)
     return s.size() <= max && std::all_of(s.begin(), s.end(), [](unsigned char c) {
         return c >= 32 && c != 127;
     });
+}
+
+// E4.2 is a separate capability handshake; v1 remains read-only.
+inline bool hex_id(const Json& value, std::size_t length)
+{
+    if (!value.is_string()) return false;
+    const auto& s = value.get_ref<const std::string&>();
+    return s.size() == length && std::all_of(s.begin(), s.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+inline void transfer_hello(const Json& v)
+{
+    require(exact_keys(v, {"protocol", "mode", "transferEnabled", "providers", "actions"}) &&
+        integer_is(v.at("protocol"), 2) && v.at("mode") == "transfer_only" &&
+        v.at("transferEnabled").is_boolean() && v.at("transferEnabled") == true &&
+        v.at("providers") == Json::array({"moonraker", "flashforge"}) &&
+        v.at("actions") == Json::array({"transfer"}));
+}
+
+inline std::string transfer_filename(const std::string& id, const std::string& provider)
+{
+    require(hex_id(id, 32));
+    return "wrex-0-" + id.substr(0, 8) + "-" + id.substr(8, 4) + "-" +
+        id.substr(12, 4) + "-" + id.substr(16, 4) + "-" + id.substr(20) +
+        (provider == "moonraker" ? ".gcode" : ".3mf");
+}
+
+inline std::string transfer_opened(const Json& v, const std::string& provider)
+{
+    require(exact_keys(v, {"sessionId", "provider", "blocked"}) &&
+        hex_id(v.at("sessionId"), 32) && v.at("provider") == provider &&
+        v.at("blocked").is_array());
+    if (!v.at("blocked").empty()) throw ControlRejected("review_pending");
+    return v.at("sessionId").get<std::string>();
+}
+
+inline void stage_ticket(const Json& v, const std::string& provider, unsigned size)
+{
+    require(exact_keys(v, {"artifactId", "provider", "byteSize", "sha256"}) &&
+        hex_id(v.at("artifactId"), 32) && v.at("provider") == provider &&
+        integer_is(v.at("byteSize"), size) && hex_id(v.at("sha256"), 64));
+}
+
+inline bool rgb(const Json& v)
+{
+    if (!v.is_string()) return false;
+    const auto& s = v.get_ref<const std::string&>();
+    return s.size() == 7 && s[0] == '#' && std::all_of(s.begin()+1, s.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    });
+}
+
+inline void transfer_review(const Json& v, const Json& ticket, const std::string& provider)
+{
+    require(exact_keys(v, {"reviewId", "operationId", "filename", "printer", "slice", "byteSize",
+                           "sha256", "expiresSeconds", "requiresPhysicalColorConfirmation"}) &&
+        hex_id(v.at("reviewId"), 32) && v.at("operationId") == ticket.at("artifactId") &&
+        v.at("filename") == transfer_filename(ticket.at("artifactId").get<std::string>(), provider) &&
+        v.at("byteSize") == ticket.at("byteSize") && v.at("sha256") == ticket.at("sha256") &&
+        integer_is(v.at("expiresSeconds"), 180) && v.at("requiresPhysicalColorConfirmation").is_boolean());
+    const auto& p = v.at("printer");
+    require(exact_keys(p, {"firmware", "state"}) && p.at("state") == "standby" &&
+        p.at("firmware").is_string() && bounded_text(p.at("firmware"), 120));
+    const auto& s = v.at("slice");
+    require(exact_keys(s, {"model", "nozzle", "material", "tools", "warnings", "total"}) &&
+        s.at("model").is_string() && bounded_text(s.at("model"), 80) &&
+        s.at("tools").is_array() && s.at("tools").size() <= 4 &&
+        s.at("warnings").is_array() && s.at("warnings").size() <= 64);
+    for (const auto& warning : s.at("warnings"))
+        require(warning.is_string() && bounded_text(warning, 200));
+    if (provider == "moonraker") {
+        require(s.at("tools").empty() && s.at("material").is_string() && bounded_text(s.at("material"), 60) &&
+            s.at("nozzle").is_string() && bounded_text(s.at("nozzle"), 32) && s.at("total").is_null() &&
+            v.at("requiresPhysicalColorConfirmation") == false);
+    } else {
+        require(!s.at("tools").empty() && s.at("total").is_number() && bounded_number(s.at("total"), 0, 100000) &&
+            s.at("nozzle").is_null() && s.at("material").is_null());
+        std::set<int> slots;
+        for (const auto& t : s.at("tools")) {
+            require(exact_keys(t, {"slot", "material", "sliceColor", "physicalColor", "grams"}) &&
+                t.at("slot").is_number_integer() && bounded_number(t.at("slot"), 1, 4) &&
+                slots.insert(t.at("slot").get<int>()).second && t.at("material").is_string() &&
+                bounded_text(t.at("material"), 60) && rgb(t.at("sliceColor")) && rgb(t.at("physicalColor")) &&
+                t.at("grams").is_number() && bounded_number(t.at("grams"), 0, 100000));
+        }
+    }
+}
+
+inline void transfer_result(const Json& v, const Json& review, const std::string& provider)
+{
+    require(exact_keys(v, {"outcome", "filename", "proof"}) && v.at("filename") == review.at("filename"));
+    if (v.at("outcome") == "acknowledged")
+        require(v.at("proof") == (provider == "moonraker" ? "exact_byte_readback" : "unique_catalog_metadata"));
+    else
+        require((v.at("outcome") == "uncertain" || v.at("outcome") == "not_sent") && v.at("proof").is_null());
 }
 
 // Return only verified, read-only display fields; reject uncorrelated or

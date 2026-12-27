@@ -1,7 +1,7 @@
 #pragma once
 
-// The v1 WREX-C stdio observation contract. No transport, credentials or
-// application state live here; the same parser is exercised by unit tests.
+// WREX-C stdio contracts: v1 observation, v2 transfer-only, v3 supervised start.
+// No transport, credentials or application state live here.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -54,8 +54,8 @@ inline Json reply(const std::string& frame, std::uint32_t id, std::uint32_t vers
         return true;
     };
     const auto envelope = Json::parse(frame, callback);
-    if (version == 2 && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
-        integer_is(envelope.at("version"), 2) && integer_is(envelope.at("id"), id) &&
+    if ((version == 2 || version == 3) && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
+        integer_is(envelope.at("version"), version) && integer_is(envelope.at("id"), id) &&
         envelope.at("ok").is_boolean() && envelope.at("ok") == false) {
         static const std::set<std::string> errors{"review_pending", "review_artifact", "review_unreachable",
             "review_not_ready", "review_firmware", "review_fault_unknown", "review_fault", "review_klipper",
@@ -135,6 +135,16 @@ inline void transfer_hello(const Json& v)
         v.at("actions") == Json::array({"transfer"}));
 }
 
+// Distinct handshake: a transfer-only bridge cannot authorize physical start.
+inline void start_pilot_hello(const Json& v)
+{
+    require(exact_keys(v, {"protocol", "mode", "transferEnabled", "providers", "actions"}) &&
+        integer_is(v.at("protocol"), 3) && v.at("mode") == "transfer_start_pilot" &&
+        v.at("transferEnabled").is_boolean() && v.at("transferEnabled") == true &&
+        v.at("providers") == Json::array({"moonraker", "flashforge"}) &&
+        v.at("actions") == Json::array({"transfer", "start"}));
+}
+
 inline std::string transfer_filename(const std::string& id, const std::string& provider)
 {
     require(hex_id(id, 32));
@@ -211,6 +221,54 @@ inline void transfer_result(const Json& v, const Json& review, const std::string
         require(v.at("proof") == (provider == "moonraker" ? "exact_byte_readback" : "unique_catalog_metadata"));
     else
         require((v.at("outcome") == "uncertain" || v.at("outcome") == "not_sent") && v.at("proof").is_null());
+}
+
+// Receipt authority belongs to the same live bridge session. It is not
+// persisted in the slicer and cannot be manually entered or fabricated.
+inline void start_pilot_transfer_result(const Json& v, const Json& review, const std::string& provider)
+{
+    require(exact_keys(v, {"outcome", "filename", "proof", "transferReceiptId"}));
+    auto transfer = v;
+    transfer.erase("transferReceiptId");
+    transfer_result(transfer, review, provider);
+    if (v.at("outcome") == "acknowledged")
+        require(hex_id(v.at("transferReceiptId"), 32));
+    else
+        require(v.at("transferReceiptId").is_null());
+}
+
+inline bool start_options(const Json& v, const std::string& provider)
+{
+    if (provider == "moonraker") return v.is_null();
+    return provider == "flashforge" && exact_keys(v, {"bedLeveling", "flowCalibration"}) &&
+        v.at("bedLeveling").is_boolean() && v.at("flowCalibration").is_boolean();
+}
+
+inline void start_review(const Json& v, const Json& transfer, const Json& previous_review,
+                         const std::string& operation, const Json& options, const std::string& provider)
+{
+    start_pilot_transfer_result(transfer, previous_review, provider);
+    require(transfer.at("outcome") == "acknowledged" &&
+        hex_id(operation, 32) && operation != previous_review.at("operationId") &&
+        start_options(options, provider) &&
+        exact_keys(v, {"reviewId", "operationId", "filename", "printer",
+                       "startOptions", "expiresSeconds", "transferReceiptId"}) &&
+        hex_id(v.at("reviewId"), 32) && v.at("reviewId") != previous_review.at("reviewId") &&
+        v.at("operationId") == operation && v.at("filename") == transfer.at("filename") &&
+        v.at("printer") == previous_review.at("printer") &&
+        v.at("startOptions") == options && start_options(v.at("startOptions"), provider) &&
+        integer_is(v.at("expiresSeconds"), 60) &&
+        v.at("transferReceiptId") == transfer.at("transferReceiptId"));
+}
+
+inline void start_result(const Json& v, const Json& review)
+{
+    require(exact_keys(v, {"outcome", "filename", "proof"}) && v.at("filename") == review.at("filename"));
+    if (v.at("outcome") == "acknowledged")
+        require(v.at("proof") == "matching_printing_state");
+    else
+        require((v.at("outcome") == "uncertain" || v.at("outcome") == "not_sent") &&
+                v.at("proof").is_null());
 }
 
 // Return only verified, read-only display fields; reject uncorrelated or

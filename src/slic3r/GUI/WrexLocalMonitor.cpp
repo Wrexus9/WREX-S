@@ -22,6 +22,7 @@
 #include <fstream>
 #include <array>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -70,8 +71,10 @@ private:
 
 class Child {
 public:
-    explicit Child(const std::filesystem::path& root, const std::atomic<bool>& stop, bool transfer = false) : m_stop(stop), m_version(transfer ? 2 : 1)
+    explicit Child(const std::filesystem::path& root, const std::atomic<bool>& stop, bool transfer = false, bool start_pilot = false) :
+        m_stop(stop), m_version(start_pilot ? 3 : transfer ? 2 : 1)
     {
+        require(!start_pilot || transfer);
         const auto exe = root / L".venv" / L"Scripts" / L"python.exe";
         const auto script = root / (transfer ? L"control_bridge.py" : L"local_bridge.py");
         require(root.is_absolute() && root.root_name().wstring().size() == 2 &&
@@ -79,7 +82,7 @@ public:
                 std::filesystem::is_regular_file(script) && !m_stop);
         // No shell, no PATH lookup, no credentials in the command line or
         // environment. -E/-s ignore Python environment and user site packages.
-        std::wstring command = L"\"" + exe.wstring() + L"\" -E -s -B \"" + script.wstring() + L"\" --stdio" + (transfer ? L" --native-transfer" : L"");
+        std::wstring command = L"\"" + exe.wstring() + L"\" -E -s -B \"" + script.wstring() + L"\" --stdio" + (start_pilot ? L" --native-start-pilot" : transfer ? L" --native-transfer" : L"");
         SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
         Handle in_child, out_child;
         require(CreatePipe(in_child.put(), m_input.put(), &security, 65536) != FALSE);
@@ -124,13 +127,13 @@ public:
         auto data = Json{{"version", m_version}, {"id", id}, {"op", op}, {"args", args}}.dump() + '\n';
         // At most one outstanding request. The total request fits easily
         // into the empty 64 KiB pipe; no unbounded producer can fill it.
-        require(data.size() <= (m_version == 2 ? 36000 : 4096));
+        require(data.size() <= (m_version >= 2 ? 36000 : 4096));
         DWORD written = 0;
         require(WriteFile(m_input.get(), data.data(), DWORD(data.size()), &written, nullptr) != FALSE &&
                 written == data.size());
         SecureZeroMemory(data.data(), data.size());
-        const auto deadline = std::chrono::steady_clock::now() + (closing ? 2s : (m_version == 2 && std::string(op) == "hello" ? 270s :
-            (m_version == 2 && std::string(op) == "execute" ? 180s : 40s)));
+        const auto deadline = std::chrono::steady_clock::now() + (closing ? 2s : (m_version >= 2 && std::string(op) == "hello" ? 270s :
+            (m_version >= 2 && std::string(op) == "execute" ? 180s : 40s)));
         std::string frame;
         while (std::chrono::steady_clock::now() < deadline && !m_stop) {
             DWORD available = 0;
@@ -164,9 +167,10 @@ struct Config {
     bool check_only;
     bool transfer = false;
     std::filesystem::path file;
+    bool start_pilot = false;
 };
 
-enum class Status { Idle, Connecting, Connected, Offline, Passed, Failed, Stopped, Reviewing, Reviewed, Sending, Transferred, Uncertain, NotSent, Rejected };
+enum class Status { Idle, Connecting, Connected, Offline, Passed, Failed, Stopped, Reviewing, Reviewed, Sending, Transferred, Uncertain, NotSent, Rejected, StartReady, StartReviewing, StartReviewed, Starting, Started, StartUncertain, StartNotSent, StartRejected };
 struct Reading {
     Status status = Status::Idle;
     Json data;
@@ -182,6 +186,14 @@ public:
     bool running() const { return m_running; }
     bool writing() const { return m_running && m_confirm; }
     void confirm() { m_confirm = true; }
+    bool start_requested() const { return m_start_requested; }
+    void request_start_review(Json options) {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_start_options = std::move(options);
+        }
+        m_start_requested = true;
+    }
     void stop() {
         m_stop = true;
         if (m_thread.joinable()) m_thread.join();
@@ -191,12 +203,15 @@ public:
         stop();
         m_stop = false;
         m_confirm = false;
+        m_start_requested = false;
+        m_start_phase = false;
+        m_start_filename.clear();
         m_running = true;
         set(Status::Connecting);
         try {
             m_thread = std::thread([this, config = std::move(config)]() mutable {
                 try {
-                    Child child(config.root, m_stop, config.transfer);
+                    Child child(config.root, m_stop, config.transfer, config.start_pilot);
                     if (config.transfer) {
                         run_transfer(child, config);
                     } else {
@@ -244,10 +259,21 @@ public:
                     }
                     }
                 } catch (const ControlRejected& e) {
-                    set(m_confirm ? Status::Uncertain : Status::Rejected, Json{{"error", e.what()}});
+                    auto data = Json{{"error", e.what()}};
+                    if (m_start_phase) {
+                        data["filename"] = m_start_filename;
+                        data["proof"] = nullptr;
+                    }
+                    set(m_start_phase ? (m_confirm ? Status::StartUncertain : Status::StartRejected) :
+                        (m_confirm ? Status::Uncertain : Status::Rejected), std::move(data));
                 } catch (...) {
                     // Never forward raw JSON, vendor exceptions or credentials.
-                    set(m_confirm ? Status::Uncertain : (m_stop ? Status::Stopped : Status::Failed));
+                    // Keep the independently correlated filename for inspection
+                    // even if the start reply is lost or malformed.
+                    const auto data = m_start_phase ?
+                        Json{{"filename", m_start_filename}, {"proof", nullptr}} : Json(nullptr);
+                    set(m_start_phase ? (m_confirm ? Status::StartUncertain : Status::StartRejected) :
+                        (m_confirm ? Status::Uncertain : (m_stop ? Status::Stopped : Status::Failed)), data);
                 }
                 m_running = false;
             });
@@ -261,7 +287,8 @@ private:
         auto greeting = child.request("hello", Json::object());
         if (greeting.contains("transferEnabled") && greeting.at("transferEnabled") == false)
             throw ControlRejected("windows_gate_failed");
-        transfer_hello(greeting);
+        if (config.start_pilot) start_pilot_hello(greeting);
+        else transfer_hello(greeting);
         auto args = Json{{"provider", config.provider}, {"address", config.address},
                          {"serial", config.serial}, {"checkCode", config.code},
                          {"operatorHandoffConfirmed", true}};
@@ -319,9 +346,19 @@ private:
             if (review.at("requiresPhysicalColorConfirmation") == true)
                 execute["physicalColorsConfirmed"] = true;
             const auto result = child.request("execute", execute);
-            transfer_result(result, review, config.provider);
-            set(result.at("outcome") == "acknowledged" ? Status::Transferred :
-                (result.at("outcome") == "not_sent" ? Status::NotSent : Status::Uncertain), result);
+            if (config.start_pilot) start_pilot_transfer_result(result, review, config.provider);
+            else transfer_result(result, review, config.provider);
+            if (config.start_pilot && result.at("outcome") == "acknowledged") {
+                // Transfer is complete. Only this live session can review a
+                // physical start; never adopt a name after reconnect.
+                m_start_filename = result.at("filename").get<std::string>();
+                m_start_phase = true;
+                m_confirm = false;
+                run_start(child, config, session, review, result);
+            } else {
+                set(result.at("outcome") == "acknowledged" ? Status::Transferred :
+                    (result.at("outcome") == "not_sent" ? Status::NotSent : Status::Uncertain), result);
+            }
         }
         // A lost close acknowledgement must never lead to a retry. The
         // transfer result is already recorded durably by the companion.
@@ -331,13 +368,73 @@ private:
         } catch (...) {}
     }
 
+    void run_start(Child& child, const Config& config, const std::string& session,
+                   const Json& transfer_review, const Json& result) {
+        // Both user acknowledgements take place AFTER verified transfer. No
+        // automatic dispatch, even when every check passes.
+        set(Status::StartReady, Json{{"review", transfer_review}, {"transfer", result}});
+        const auto review_deadline = std::chrono::steady_clock::now() + 180s;
+        while (!m_start_requested && !m_stop && std::chrono::steady_clock::now() < review_deadline)
+            std::this_thread::sleep_for(20ms);
+        if (m_stop) return;
+        if (!m_start_requested || std::chrono::steady_clock::now() >= review_deadline) {
+            set(Status::StartNotSent, result);
+            return;
+        }
+        Json options;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            options = m_start_options;
+        }
+        require(start_options(options, config.provider));
+        // A start is a different operation, with an independent identifier.
+        // The bridge binds it to the receipt, original artifact and owner.
+        std::random_device random;
+        std::string operation;
+        const std::string digits = "0123456789abcdef";
+        for (int i = 0; i < 16; ++i) {
+            const auto byte = random() & 255;
+            operation += digits[byte >> 4];
+            operation += digits[byte & 15];
+        }
+        require(operation != transfer_review.at("operationId") && operation != result.at("transferReceiptId") &&
+                operation != session);
+        set(Status::StartReviewing, result);
+        // The native timeout includes the preparation round trip, rather
+        // than assuming that a modal dialog extends bridge authorization.
+        const auto deadline = std::chrono::steady_clock::now() + 60s;
+        const auto review = child.request("prepare", Json{{"sessionId", session},
+            {"operationId", operation}, {"action", "start"},
+            {"target", {{"transferReceiptId", result.at("transferReceiptId")}, {"startOptions", options}}},
+            {"physicalReviewed", true}});
+        start_review(review, result, transfer_review, operation, options, config.provider);
+        set(Status::StartReviewed, review);
+        while (!m_confirm && !m_stop && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(20ms);
+        if (m_stop) return;
+        if (!m_confirm || std::chrono::steady_clock::now() >= deadline) {
+            set(Status::StartNotSent, result);
+            return;
+        }
+        set(Status::Starting, review);
+        const auto started = child.request("execute", Json{{"sessionId", session},
+            {"operationId", operation}, {"reviewId", review.at("reviewId")}, {"operatorConfirmed", true}});
+        start_result(started, review);
+        set(started.at("outcome") == "acknowledged" ? Status::Started :
+            (started.at("outcome") == "not_sent" ? Status::StartNotSent : Status::StartUncertain), started);
+    }
+
     void set(Status status, Json data = nullptr) {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_reading = {status, std::move(data)};
     }
     std::mutex m_mutex;
     Reading m_reading;
-    std::atomic<bool> m_stop{false}, m_running{false}, m_confirm{false};
+    Json m_start_options;
+    // m_start_phase is set/reset only by the worker or when it is joined.
+    bool m_start_phase = false;
+    std::string m_start_filename;
+    std::atomic<bool> m_stop{false}, m_running{false}, m_confirm{false}, m_start_requested{false};
     std::thread m_thread;
 };
 
@@ -395,6 +492,21 @@ wxString display_review(const Json& v)
     return text;
 }
 
+wxString display_start_review(const Json& v)
+{
+    wxString text = wxString::Format(_L("Remote file: %s\nFirmware / software: %s\nPrinter state: standby"),
+        display(v.at("filename")), display(v.at("printer").at("firmware")));
+    const auto& options = v.at("startOptions");
+    if (options.is_null())
+        text += "\n" + _L("K1 Max: no additional start options.");
+    else {
+        text += "\n" + wxString::Format(_L("Bed leveling: %s\nFlow calibration: %s"),
+            options.at("bedLeveling") == true ? _L("Yes") : _L("No"),
+            options.at("flowCalibration") == true ? _L("Yes") : _L("No"));
+    }
+    return text;
+}
+
 class MonitorDialog : public wxDialog {
 public:
     explicit MonitorDialog(wxWindow* parent) :
@@ -403,7 +515,7 @@ public:
     {
         auto* outer = new wxBoxSizer(wxVERTICAL);
         auto* description = new wxStaticText(this, wxID_ANY,
-            _L("Select a trusted WREX-C installation. Read-only by default; optional exported-slice transfer. No website, print start or automatic inventory changes."));
+            _L("Select a trusted WREX-C installation. Read-only by default; optional exported-slice transfer and supervised start pilot. No website or automatic inventory changes."));
         description->Wrap(560);
         outer->Add(description, 0, wxALL | wxEXPAND, 10);
         auto* fields = new wxFlexGridSizer(2, 8, 8);
@@ -428,14 +540,26 @@ public:
         m_address->SetMaxLength(256);
         m_serial->SetMaxLength(256);
         m_code->SetMaxLength(256);
-        m_transfer = new wxCheckBox(this, wxID_ANY, _L("Enable transfer-only review (Windows validation required)"));
+        m_transfer = new wxCheckBox(this, wxID_ANY, _L("Enable transfer review (Windows validation required)"));
         add(_L("Mode"), m_transfer);
+        m_pilot = new wxCheckBox(this, wxID_ANY, _L("Enable supervised physical start (pilot; accepted E4.2 required)"));
+        add(_L("Start pilot"), m_pilot);
         m_file = new wxFilePickerCtrl(this, wxID_ANY, wxEmptyString, _L("Select an exported sliced file"),
             _L("Exported slices (*.gcode;*.3mf)|*.gcode;*.3mf"), wxDefaultPosition, wxDefaultSize,
             wxFLP_OPEN | wxFLP_FILE_MUST_EXIST | wxFLP_USE_TEXTCTRL);
         add(_L("Exported slice"), m_file);
+        m_bed = new wxChoice(this, wxID_ANY);
+        m_flow = new wxChoice(this, wxID_ANY);
+        for (auto* option : {m_bed, m_flow}) {
+            option->Append(_L("Choose after transfer"));
+            option->Append(_L("Yes"));
+            option->Append(_L("No"));
+            option->SetSelection(0);
+        }
+        add(_L("C5P bed leveling"), m_bed);
+        add(_L("C5P flow calibration"), m_flow);
         outer->Add(fields, 0, wxEXPAND | wxLEFT | wxRIGHT, 10);
-        m_handoff = new wxCheckBox(this, wxID_ANY, _L("I stopped other WREX-C monitoring and control for this printer."));
+        m_handoff = new wxCheckBox(this, wxID_ANY, _L("I stopped other WREX-C and vendor-app control of this printer."));
         outer->Add(m_handoff, 0, wxALL, 10);
         auto* buttons = new wxBoxSizer(wxHORIZONTAL);
         m_test = new wxButton(this, wxID_ANY, _L("Test bridge offline"));
@@ -447,6 +571,12 @@ public:
         m_send = new wxButton(this, wxID_ANY, _L("Transfer reviewed file"));
         buttons->Add(m_send);
         outer->Add(buttons, 0, wxLEFT | wxRIGHT | wxBOTTOM, 10);
+        auto* start_buttons = new wxBoxSizer(wxHORIZONTAL);
+        m_review_start = new wxButton(this, wxID_ANY, _L("Review physical start"));
+        m_execute_start = new wxButton(this, wxID_ANY, _L("Start reviewed print"));
+        start_buttons->Add(m_review_start, 0, wxRIGHT, 8);
+        start_buttons->Add(m_execute_start);
+        outer->Add(start_buttons, 0, wxLEFT | wxRIGHT | wxBOTTOM, 10);
         m_status = new wxStaticText(this, wxID_ANY, _L("Disconnected"));
         outer->Add(m_status, 0, wxALL, 10);
         m_output = new wxTextCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(560, 240),
@@ -459,7 +589,13 @@ public:
         m_test->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { start(true); });
         m_start->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { start(false); });
         m_stop->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { if (m_worker.writing()) return; m_worker.stop(); m_handoff->SetValue(false); update(); });
-        m_transfer->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { m_handoff->SetValue(false); update(); });
+        m_transfer->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
+            if (!m_transfer->GetValue()) m_pilot->SetValue(false);
+            m_handoff->SetValue(false); update();
+        });
+        m_pilot->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { m_handoff->SetValue(false); update(); });
+        for (auto* option : {m_bed, m_flow})
+            option->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { update(); });
         m_send->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
             const auto reading = m_worker.reading();
             if (reading.status != Status::Reviewed || !m_worker.running() || m_worker.writing()) return;
@@ -470,6 +606,40 @@ public:
                 m_worker.running() && m_worker.reading().status == Status::Reviewed) {
                 m_worker.confirm();
                 update();
+            }
+        });
+        m_review_start->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            const auto reading = m_worker.reading();
+            if (reading.status != Status::StartReady || !m_worker.running() || m_worker.writing() ||
+                m_worker.start_requested() || !m_pilot->GetValue()) return;
+            const bool flash = m_provider->GetSelection() == 1;
+            if (flash && (m_bed->GetSelection() <= 0 || m_flow->GetSelection() <= 0)) return;
+            const Json options = flash ? Json{{"bedLeveling", m_bed->GetSelection() == 1},
+                {"flowCalibration", m_flow->GetSelection() == 1}} : Json(nullptr);
+            auto prompt = _L("I am physically at the correct printer, the bed and motion area are clear, and I inspected the exact transferred file, nozzle, plate and loaded materials/slots. No other app or operator will start a job. I will supervise the print.\n\nPrepare a physical-start review only?");
+            if (flash)
+                prompt += "\n" + wxString::Format(_L("Bed leveling: %s\nFlow calibration: %s"),
+                    options.at("bedLeveling") == true ? _L("Yes") : _L("No"),
+                    options.at("flowCalibration") == true ? _L("Yes") : _L("No"));
+            if (wxMessageBox(prompt, _L("Confirm physical inspection"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) == wxYES &&
+                m_worker.running() && m_worker.reading().status == Status::StartReady && !m_worker.start_requested()) {
+                m_worker.request_start_review(options);
+                update();
+            }
+        });
+        m_execute_start->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            const auto reading = m_worker.reading();
+            if (reading.status != Status::StartReviewed || !m_worker.running() || m_worker.writing() ||
+                !m_pilot->GetValue()) return;
+            const auto prompt = display_start_review(reading.data) + "\n\n" +
+                _L("This will command physical printer motion and heating. I confirm the bed is still clear, the printer is ready, and I am present to supervise. Start this exact reviewed print now?");
+            if (wxMessageBox(prompt, _L("Confirm physical print start"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) == wxYES &&
+                m_worker.running() && !m_worker.writing()) {
+                const auto current = m_worker.reading();
+                if (current.status == Status::StartReviewed && current.data == reading.data) {
+                    m_worker.confirm();
+                    update();
+                }
             }
         });
         Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& e) {
@@ -487,12 +657,18 @@ private:
     void start(bool test) {
         if (m_worker.running()) return;
         if (m_root->GetPath().empty() || (!test && (!m_handoff->GetValue() || m_address->GetValue().empty() || (m_transfer->GetValue() && m_file->GetPath().empty())))) return;
+        if (!test && m_transfer->GetValue() && m_pilot->GetValue() &&
+            wxMessageBox(_L("I have accepted E4.2 native transfer on this printer and understand this candidate can issue one supervised print start. The Windows companion gate must pass. Continue?"),
+                _L("Opt in to supervised start pilot"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) != wxYES) return;
         const bool flash = m_provider->GetSelection() == 1;
         Config cfg{std::filesystem::path(m_root->GetPath().ToStdWstring()), flash ? "flashforge" : "moonraker",
                    test ? "" : m_address->GetValue().ToStdString(wxConvUTF8),
                    !test && flash ? m_serial->GetValue().ToStdString(wxConvUTF8) : "",
                    !test && flash ? m_code->GetValue().ToStdString(wxConvUTF8) : "", test,
-                   !test && m_transfer->GetValue(), std::filesystem::path(m_file->GetPath().ToStdWstring())};
+                   !test && m_transfer->GetValue(), std::filesystem::path(m_file->GetPath().ToStdWstring()),
+                   !test && m_transfer->GetValue() && m_pilot->GetValue()};
+        m_bed->SetSelection(0);
+        m_flow->SetSelection(0);
         if (!test) m_code->Clear();
         m_handoff->SetValue(false);
         m_worker.start(std::move(cfg));
@@ -504,6 +680,8 @@ private:
         m_root->Enable(!busy);
         const bool transfer = m_transfer->GetValue();
         m_transfer->Enable(!busy);
+        const bool pilot = transfer && m_pilot->GetValue();
+        m_pilot->Enable(!busy && transfer);
         m_file->Enable(!busy && transfer);
         m_start->SetLabel(transfer ? _L("Review slice and printer") : _L("Connect"));
         m_provider->Enable(!busy);
@@ -518,6 +696,11 @@ private:
         m_close->Enable(!m_worker.writing());
         const auto reading = m_worker.reading();
         m_send->Enable(busy && !m_worker.writing() && reading.status == Status::Reviewed);
+        const bool start_ready = pilot && busy && reading.status == Status::StartReady && !m_worker.start_requested();
+        m_bed->Enable(start_ready && flash);
+        m_flow->Enable(start_ready && flash);
+        m_review_start->Enable(start_ready && (!flash || (m_bed->GetSelection() > 0 && m_flow->GetSelection() > 0)));
+        m_execute_start->Enable(pilot && busy && !m_worker.writing() && reading.status == Status::StartReviewed);
         wxString status;
         switch (reading.status) {
         case Status::Connecting: status = transfer ? _L("Checking Windows regressions and connecting…") : _L("Connecting…"); break;
@@ -529,6 +712,14 @@ private:
         case Status::Reviewed: status = _L("Review ready — expires within 3 minutes"); break;
         case Status::Sending: status = _L("Transfer in progress — do not close"); break;
         case Status::Transferred: status = _L("Transfer acknowledged — inspect printer; no print started by WREX"); break;
+        case Status::StartReady: status = _L("Transfer acknowledged — inspect printer within 3 minutes"); break;
+        case Status::StartReviewing: status = _L("Checking transferred file and printer again — no start sent"); break;
+        case Status::StartReviewed: status = _L("Start review ready — expires within 60 seconds"); break;
+        case Status::Starting: status = _L("Physical print start in progress — do not close"); break;
+        case Status::Started: status = _L("Start acknowledged — supervise printer, use its panel for controls"); break;
+        case Status::StartUncertain: status = _L("Start outcome uncertain — inspect printer. No automatic retry."); break;
+        case Status::StartNotSent: status = _L("Start not sent or expired — transfer was acknowledged earlier"); break;
+        case Status::StartRejected: status = _L("Start review rejected — inspect transferred file and printer"); break;
         case Status::Uncertain: status = _L("Outcome uncertain — inspect printer. No automatic retry."); break;
         case Status::NotSent: status = _L("Review expired or transfer not sent"); break;
         case Status::Rejected: status = _L("Review rejected — no transfer authorized"); break;
@@ -539,25 +730,41 @@ private:
         if (reading.status == Status::Connected) output = display_snapshot(reading.data);
         else if (reading.status == Status::Reviewed || reading.status == Status::Sending)
             output = display_review(reading.data);
-        else if (reading.status == Status::Transferred || (reading.status == Status::Uncertain && reading.data.contains("filename")))
+        else if (reading.status == Status::StartReady) {
+            output = display_review(reading.data.at("review"));
+            output += "\n" + wxString::Format(_L("Transfer evidence: %s\nNo start sent. Choose physical start options (C5P), then review only."),
+                display(reading.data.at("transfer").at("proof")));
+        } else if (reading.status == Status::StartReviewed || reading.status == Status::Starting)
+            output = display_start_review(reading.data);
+        else if ((reading.status == Status::Transferred || reading.status == Status::Uncertain ||
+                  reading.status == Status::StartReviewing || reading.status == Status::Started ||
+                  reading.status == Status::StartNotSent || reading.status == Status::StartUncertain) &&
+                 reading.data.contains("filename"))
             output = wxString::Format(_L("Remote file: %s\nEvidence: %s"), display(reading.data.at("filename")), display(reading.data.at("proof")));
-        else if (reading.status == Status::Rejected && reading.data.contains("error")) {
-            output = display(reading.data.at("error"));
-            if (reading.data.at("error") == "windows_gate_failed")
-                output += "\n" + _L("Run the WREX-C Windows regression launcher to obtain diagnostics.");
+        else if (reading.status == Status::Rejected || reading.status == Status::StartRejected) {
+            if (reading.data.contains("filename"))
+                output = wxString::Format(_L("Remote file: %s"), display(reading.data.at("filename")));
+            if (reading.data.contains("error")) {
+                if (!output.empty()) output += "\n";
+                output += display(reading.data.at("error"));
+                if (reading.data.at("error") == "windows_gate_failed")
+                    output += "\n" + _L("Run the WREX-C Windows regression launcher to obtain diagnostics.");
+            }
         }
-        if (reading.status == Status::Uncertain || (reading.status == Status::Rejected && reading.data.at("error") == "review_pending"))
-            output += "\n" + _L("Inspect the printer and use the WREX-C transfer pilot to review and resolve any pending operation before trying again.");
+        if (reading.status == Status::Uncertain || reading.status == Status::StartUncertain ||
+            ((reading.status == Status::Rejected || reading.status == Status::StartRejected) &&
+             reading.data.contains("error") && reading.data.at("error") == "review_pending"))
+            output += "\n" + _L("Inspect the printer and use the WREX-C pilot's pending-operation review before trying again.");
         if (m_output->GetValue() != output) m_output->ChangeValue(output);
     }
     MonitorWorker m_worker;
     wxTimer m_timer;
     wxDirPickerCtrl* m_root{};
-    wxChoice* m_provider{};
+    wxChoice *m_provider{}, *m_bed{}, *m_flow{};
     wxTextCtrl *m_address{}, *m_serial{}, *m_code{}, *m_output{};
-    wxCheckBox *m_handoff{}, *m_transfer{};
+    wxCheckBox *m_handoff{}, *m_transfer{}, *m_pilot{};
     wxFilePickerCtrl* m_file{};
-    wxButton *m_test{}, *m_start{}, *m_stop{}, *m_send{}, *m_close{};
+    wxButton *m_test{}, *m_start{}, *m_stop{}, *m_send{}, *m_close{}, *m_review_start{}, *m_execute_start{};
     wxStaticText* m_status{};
 };
 } // namespace

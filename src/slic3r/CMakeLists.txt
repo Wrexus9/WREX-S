@@ -378,6 +378,9 @@ set(SLIC3R_GUI_SOURCES
     GUI/LinuxDisplayBackend.hpp
     GUI/MainFrame.cpp
     GUI/MainFrame.hpp
+    GUI/WrexLocalMonitor.cpp
+    GUI/WrexLocalMonitor.hpp
+    Utils/WrexLocalProtocol.hpp
     GUI/MarkdownTip.cpp
     GUI/MarkdownTip.hpp
     GUI/MediaFilePanel.cpp
@@ -1107,3 +1110,4 @@ if (ORCA_BUILD_PYTHON_STUBGEN_MODULE)
         PREFIX ""
     )
 endif()
+

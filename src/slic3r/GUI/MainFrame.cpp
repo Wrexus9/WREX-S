@@ -1,4 +1,7 @@
 #include "MainFrame.hpp"
+#ifdef _WIN32
+#include "WrexLocalMonitor.hpp"
+#endif
 
 #include <wx/event.h>
 #include "slic3r/GUI/Event.hpp"
@@ -3639,6 +3642,11 @@ void MainFrame::init_menubar_as_editor()
         "", nullptr, []() { return true; }, this);
 
     auto top_menu = m_topbar->GetTopMenu();
+#ifdef _WIN32
+    append_menu_item(top_menu, wxID_ANY, _L("WREX-C local monitor"), _L("Open the optional read-only LAN monitor"),
+        [this](wxCommandEvent&) { show_wrex_local_monitor(this); },
+        "", nullptr, []() { return true; }, this);
+#endif
     top_menu->AppendSeparator();
 
     append_shortcut_item(

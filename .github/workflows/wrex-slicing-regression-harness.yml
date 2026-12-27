@@ -1,0 +1,19 @@
+name: WREX-S slicing regression harness
+on:
+  push:
+    branches: [wrex/slicing-regression-coin]
+    paths:
+      - 'docs/wrex/reference/slicing-regression/**'
+      - '.github/workflows/wrex-slicing-regression-harness.yml'
+permissions:
+  contents: read
+jobs:
+  fixture-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # same pin as Windows workflow
+        with:
+          persist-credentials: false
+      - name: Test synthetic artifact assertion harness
+        run: python3 -m unittest discover -s docs/wrex/reference/slicing-regression -v

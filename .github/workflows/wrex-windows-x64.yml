@@ -165,13 +165,17 @@ jobs:
         env:
           DEPS_KEY: ${{ needs.dependencies.outputs.deps-key }}
         run: |
-          $ccache = Get-Command ccache.exe -CommandType Application -ErrorAction Stop
+          $ccache = (Get-Item -LiteralPath $env:WREX_CCACHE_EXE -ErrorAction Stop).FullName
+          $onPath = @(where.exe ccache.exe)[0]
+          if ($LASTEXITCODE -ne 0 -or $onPath -ne $ccache) {
+              throw "Pinned ccache not first on PATH. Expected $ccache, found $onPath"
+          }
           ccache --version
           if ($LASTEXITCODE -ne 0) { throw 'Cannot execute ccache.' }
           # The dependency key includes the image, CMake/Ninja, and dependency
           # inputs. The binary hash also partitions incompatible ccache versions.
           # Do not key on the entire source revision; ccache hashes each compile.
-          $binaryHash = (Get-FileHash $ccache.Source -Algorithm SHA256).Hash.ToLowerInvariant()
+          $binaryHash = (Get-FileHash $ccache -Algorithm SHA256).Hash.ToLowerInvariant()
           if (-not $env:DEPS_KEY -or -not $env:ImageVersion) {
             throw 'Compiler cache compatibility identity is incomplete.'
           }

@@ -8,7 +8,12 @@ $env:CCACHE_DIR = Join-Path $env:GITHUB_WORKSPACE '.ccache-smoke'
 $env:CCACHE_MAXSIZE = '3G'
 $env:CCACHE_COMPILERCHECK = 'content'
 $env:CCACHE_SLOPPINESS = ''
-$ccache = (Get-Command ccache.exe -CommandType Application).Source.Replace('\', '/')
+$ccache = (Get-Item -LiteralPath $env:WREX_CCACHE_EXE -ErrorAction Stop).FullName
+$onPath = @(where.exe ccache.exe)[0]
+if ($LASTEXITCODE -ne 0 -or $onPath -ne $ccache) {
+    throw "Pinned ccache not first on PATH. Expected $ccache, found $onPath"
+}
+$ccache = $ccache.Replace('\', '/')
 $vswhere = Join-Path "${env:ProgramFiles(x86)}" 'Microsoft Visual Studio\Installer\vswhere.exe'
 $vs = & $vswhere -nologo -products '*' -latest -property installationPath
 if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'Visual Studio installation not found.' }

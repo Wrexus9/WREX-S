@@ -4,7 +4,7 @@
 $ErrorActionPreference = 'Stop'
 $version = '4.13.6'
 $expectedHash = '3d7cebb05850ad704e197b3f1d3f0f924ab6c9fdfc561578e146184fe9d89380'
-if (-not $env:RUNNER_TEMP -or -not $env:GITHUB_PATH) {
+if (-not $env:RUNNER_TEMP -or -not $env:GITHUB_PATH -or -not $env:GITHUB_ENV) {
     throw 'This installer is intended for a GitHub Actions Windows runner.'
 }
 $root = Join-Path $env:RUNNER_TEMP "wrex-ccache-$version-$([guid]::NewGuid().ToString('N'))"
@@ -31,3 +31,4 @@ $reported | Write-Host
 Write-Host "Verified archive SHA-256: $actualHash"
 Write-Host "Executable SHA-256: $((Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
 $exe.Directory.FullName | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+"WREX_CCACHE_EXE=$($exe.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV

@@ -17,3 +17,11 @@ target_include_directories(wrex_protocol_smoke PRIVATE "${WREX_ROOT}/src" "${NLO
 target_link_libraries(wrex_protocol_smoke PRIVATE Catch2::Catch2WithMain)
 enable_testing()
 add_test(NAME wrex_protocol_smoke COMMAND wrex_protocol_smoke)
+
+# Companion-generated fixture contains synthetic response metadata only, not
+# printer files or credentials. Replay the shared wire protocol in isolation.
+add_executable(wrex_active_wire_replay active_wire_replay.cpp)
+target_compile_features(wrex_active_wire_replay PRIVATE cxx_std_17)
+target_include_directories(wrex_active_wire_replay PRIVATE "${WREX_ROOT}/src" "${NLOHMANN_INCLUDE}")
+add_test(NAME wrex_active_wire_replay COMMAND wrex_active_wire_replay
+    "${CMAKE_CURRENT_LIST_DIR}/active_wire_fixture.json")

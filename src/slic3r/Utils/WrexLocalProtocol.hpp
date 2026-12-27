@@ -1,6 +1,6 @@
 #pragma once
 
-// WREX-C stdio contracts: v1 observation, v2 transfer-only, v3 supervised start.
+// WREX-C stdio: v1 observation, v2 transfer-only, v3 supervised start, v4 active controls.
 // No transport, credentials or application state live here.
 #include <algorithm>
 #include <cstddef>
@@ -54,7 +54,7 @@ inline Json reply(const std::string& frame, std::uint32_t id, std::uint32_t vers
         return true;
     };
     const auto envelope = Json::parse(frame, callback);
-    if ((version == 2 || version == 3) && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
+    if ((version == 2 || version == 3 || version == 4) && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
         integer_is(envelope.at("version"), version) && integer_is(envelope.at("id"), id) &&
         envelope.at("ok").is_boolean() && envelope.at("ok") == false) {
         static const std::set<std::string> errors{"review_pending", "review_artifact", "review_unreachable",
@@ -143,6 +143,15 @@ inline void start_pilot_hello(const Json& v)
         v.at("transferEnabled").is_boolean() && v.at("transferEnabled") == true &&
         v.at("providers") == Json::array({"moonraker", "flashforge"}) &&
         v.at("actions") == Json::array({"transfer", "start"}));
+}
+
+inline void active_pilot_hello(const Json& v)
+{
+    require(exact_keys(v, {"protocol", "mode", "transferEnabled", "providers", "actions"}) &&
+        integer_is(v.at("protocol"), 4) && v.at("mode") == "active_control_pilot" &&
+        v.at("transferEnabled").is_boolean() && v.at("transferEnabled") == true &&
+        v.at("providers") == Json::array({"moonraker", "flashforge"}) &&
+        v.at("actions") == Json::array({"transfer", "start", "pause", "resume", "cancel"}));
 }
 
 inline std::string transfer_filename(const std::string& id, const std::string& provider)
@@ -266,6 +275,69 @@ inline void start_result(const Json& v, const Json& review)
     require(exact_keys(v, {"outcome", "filename", "proof"}) && v.at("filename") == review.at("filename"));
     if (v.at("outcome") == "acknowledged")
         require(v.at("proof") == "matching_printing_state");
+    else
+        require((v.at("outcome") == "uncertain" || v.at("outcome") == "not_sent") &&
+                v.at("proof").is_null());
+}
+
+// The native controls are linked to the exact freshly started job. The
+// bridge cannot grant additional commands or change the observed job identity.
+inline Json active_actions(const Json& state)
+{
+    if (state == "printing") return Json::array({"pause", "cancel"});
+    if (state == "paused") return Json::array({"resume", "cancel"});
+    require(state == "complete" || state == "cancelled" || state == "unavailable");
+    return Json::array();
+}
+
+inline bool active_action_allowed(const Json& observation, const std::string& action)
+{
+    const auto actions = active_actions(observation.at("state"));
+    return std::find(actions.begin(), actions.end(), Json(action)) != actions.end();
+}
+
+inline void active_poll_result(const Json& v, const Json& started_review, std::uint32_t sequence,
+                               const std::string& expected_state)
+{
+    require(exact_keys(v, {"transferReceiptId", "filename", "firmware", "state", "sequence", "actions"}) &&
+        v.at("transferReceiptId") == started_review.at("transferReceiptId") &&
+        v.at("filename") == started_review.at("filename") &&
+        v.at("firmware") == started_review.at("printer").at("firmware") &&
+        sequence > 0 && integer_is(v.at("sequence"), sequence) &&
+        (expected_state == "printing" || expected_state == "paused") &&
+        (v.at("state") == expected_state || v.at("state") == "complete" ||
+         v.at("state") == "cancelled" || v.at("state") == "unavailable") &&
+        v.at("actions") == active_actions(v.at("state")));
+}
+
+inline void active_control_review(const Json& v, const Json& observation, const std::string& operation,
+                                  const std::string& action)
+{
+    require(active_action_allowed(observation, action) &&
+        exact_keys(v, {"reviewId", "operationId", "filename", "printer", "action",
+                       "expiresSeconds", "transferReceiptId"}) &&
+        hex_id(operation, 32) && v.at("operationId") == operation &&
+        hex_id(v.at("reviewId"), 32) && v.at("reviewId") != v.at("operationId") &&
+        v.at("filename") == observation.at("filename") &&
+        v.at("transferReceiptId") == observation.at("transferReceiptId") &&
+        v.at("printer") == Json{{"firmware", observation.at("firmware")}, {"state", observation.at("state")}} &&
+        v.at("action") == action && integer_is(v.at("expiresSeconds"), 60));
+}
+
+inline std::string active_result_state(const std::string& action)
+{
+    if (action == "pause") return "paused";
+    if (action == "resume") return "printing";
+    require(action == "cancel");
+    return "cancelled";
+}
+
+inline void active_control_result(const Json& v, const Json& review)
+{
+    require(exact_keys(v, {"outcome", "filename", "proof"}) && v.at("filename") == review.at("filename"));
+    const auto expected = active_result_state(review.at("action").get<std::string>());
+    if (v.at("outcome") == "acknowledged")
+        require(v.at("proof") == "matching_" + expected + "_state");
     else
         require((v.at("outcome") == "uncertain" || v.at("outcome") == "not_sent") &&
                 v.at("proof").is_null());

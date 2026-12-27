@@ -1,0 +1,668 @@
+[
+  {
+    "provider": "moonraker",
+    "byteSize": 141,
+    "hello": {
+      "id": 1,
+      "reply": {
+        "version": 4,
+        "id": 1,
+        "ok": true,
+        "result": {
+          "protocol": 4,
+          "mode": "active_control_pilot",
+          "transferEnabled": true,
+          "providers": [
+            "moonraker",
+            "flashforge"
+          ],
+          "actions": [
+            "transfer",
+            "start",
+            "pause",
+            "resume",
+            "cancel"
+          ]
+        }
+      }
+    },
+    "open": {
+      "id": 2,
+      "reply": {
+        "version": 4,
+        "id": 2,
+        "ok": true,
+        "result": {
+          "sessionId": "7ce83d797f004437a7f3c7a98887c467",
+          "provider": "moonraker",
+          "blocked": []
+        }
+      }
+    },
+    "ticket": {
+      "id": 5,
+      "reply": {
+        "version": 4,
+        "id": 5,
+        "ok": true,
+        "result": {
+          "artifactId": "fd96a9dba48046e087cf441097084130",
+          "provider": "moonraker",
+          "byteSize": 141,
+          "sha256": "db964aba06f290b9ab40a52b2bdbcce16b3277095028cd9df525a5fa49082bff"
+        }
+      }
+    },
+    "transferReview": {
+      "id": 6,
+      "reply": {
+        "version": 4,
+        "id": 6,
+        "ok": true,
+        "result": {
+          "reviewId": "3ba1cb9760d84904829b2e7dc812b49e",
+          "operationId": "fd96a9dba48046e087cf441097084130",
+          "filename": "wrex-0-fd96a9db-a480-46e0-87cf-441097084130.gcode",
+          "printer": {
+            "firmware": "synthetic",
+            "state": "standby"
+          },
+          "slice": {
+            "model": "Creality K1 Max",
+            "nozzle": "0.4",
+            "material": "PETG",
+            "tools": [],
+            "warnings": [],
+            "total": null
+          },
+          "byteSize": 141,
+          "sha256": "db964aba06f290b9ab40a52b2bdbcce16b3277095028cd9df525a5fa49082bff",
+          "expiresSeconds": 180,
+          "requiresPhysicalColorConfirmation": false
+        }
+      }
+    },
+    "transferResult": {
+      "id": 7,
+      "reply": {
+        "version": 4,
+        "id": 7,
+        "ok": true,
+        "result": {
+          "outcome": "acknowledged",
+          "filename": "wrex-0-fd96a9db-a480-46e0-87cf-441097084130.gcode",
+          "proof": "exact_byte_readback",
+          "transferReceiptId": "4810d9cdb6c4436092d7756dd4360ab9"
+        }
+      }
+    },
+    "startReview": {
+      "id": 8,
+      "reply": {
+        "version": 4,
+        "id": 8,
+        "ok": true,
+        "result": {
+          "reviewId": "54a99910d4b140ef8e0236aa7d874f35",
+          "operationId": "680137666d09482a8960f70d439bf29e",
+          "filename": "wrex-0-fd96a9db-a480-46e0-87cf-441097084130.gcode",
+          "printer": {
+            "firmware": "synthetic",
+            "state": "standby"
+          },
+          "startOptions": null,
+          "expiresSeconds": 60,
+          "transferReceiptId": "4810d9cdb6c4436092d7756dd4360ab9"
+        }
+      }
+    },
+    "startResult": {
+      "id": 9,
+      "reply": {
+        "version": 4,
+        "id": 9,
+        "ok": true,
+        "result": {
+          "filename": "wrex-0-fd96a9db-a480-46e0-87cf-441097084130.gcode",
+          "proof": "matching_printing_state",
+          "outcome": "acknowledged"
+        }
+      }
+    },
+    "startOperation": "680137666d09482a8960f70d439bf29e",
+    "startOptions": null,
+    "controls": [
+      {
+        "action": "pause",
+        "operationId": "17a9386f69c2401c9821c461f9f945e6",
+        "poll": {
+          "id": 10,
+          "reply": {
+            "version": 4,
+            "id": 10,
+            "ok": true,
+            "result": {
+              "transferReceiptId": "4810d9cdb6c4436092d7756dd4360ab9",
+              "filename": "wrex-0-fd96a9db-a480-46e0-87cf-441097084130.gcode",
+              "firmware": "synthetic",
+              "state": "printing",
+              "sequence": 1,
+              "actions": [
+                "pause",
+                "cancel"
+              ]
+            }
+          }
+        },
+        "review": {
+          "id": 11,
+          "reply": {
+            "version": 4,
+            "id": 11,
+            "ok": true,
+            "result": {
+              "reviewId": "ff3497a30c5f4f66bb5502d2a670de16",
+              "operationId": "17a9386f69c2401c9821c461f9f945e6",
+              "filename": "wrex-0-fd96a9db-a480-46e0-87cf-441097084130.gcode",
+              "printer": {
+                "firmware": "synthetic",
+                "state": "printing"
+              },
+              "action": "pause",
+              "expiresSeconds": 60,
+              "transferReceiptId": "4810d9cdb6c4436092d7756dd4360ab9"
+            }
+          }
+        },
+        "result": {
+          "id": 12,
+          "reply": {
+            "version": 4,
+            "id": 12,
+            "ok": true,
+            "result": {
+              "filename": "wrex-0-fd96a9db-a480-46e0-87cf-441097084130.gcode",
+              "proof": "matching_paused_state",
+              "outcome": "acknowledged"
+            }
+          }
+        }
+      },
+      {
+        "action": "resume",
+        "operationId": "20f0b701a34f48a98c85e71d0bafaf71",
+        "poll": {
+          "id": 13,
+          "reply": {
+            "version": 4,
+            "id": 13,
+            "ok": true,
+            "result": {
+              "transferReceiptId": "4810d9cdb6c4436092d7756dd4360ab9",
+              "filename": "wrex-0-fd96a9db-a480-46e0-87cf-441097084130.gcode",
+              "firmware": "synthetic",
+              "state": "paused",
+              "sequence": 2,
+              "actions": [
+                "resume",
+                "cancel"
+              ]
+            }
+          }
+        },
+        "review": {
+          "id": 14,
+          "reply": {
+            "version": 4,
+            "id": 14,
+            "ok": true,
+            "result": {
+              "reviewId": "b584b94bf0f14397afbe603fecfcce48",
+              "operationId": "20f0b701a34f48a98c85e71d0bafaf71",
+              "filename": "wrex-0-fd96a9db-a480-46e0-87cf-441097084130.gcode",
+              "printer": {
+                "firmware": "synthetic",
+                "state": "paused"
+              },
+              "action": "resume",
+              "expiresSeconds": 60,
+              "transferReceiptId": "4810d9cdb6c4436092d7756dd4360ab9"
+            }
+          }
+        },
+        "result": {
+          "id": 15,
+          "reply": {
+            "version": 4,
+            "id": 15,
+            "ok": true,
+            "result": {
+              "filename": "wrex-0-fd96a9db-a480-46e0-87cf-441097084130.gcode",
+              "proof": "matching_printing_state",
+              "outcome": "acknowledged"
+            }
+          }
+        }
+      },
+      {
+        "action": "cancel",
+        "operationId": "253d2ead34344ede8a41b9af61ccb9fb",
+        "poll": {
+          "id": 16,
+          "reply": {
+            "version": 4,
+            "id": 16,
+            "ok": true,
+            "result": {
+              "transferReceiptId": "4810d9cdb6c4436092d7756dd4360ab9",
+              "filename": "wrex-0-fd96a9db-a480-46e0-87cf-441097084130.gcode",
+              "firmware": "synthetic",
+              "state": "printing",
+              "sequence": 3,
+              "actions": [
+                "pause",
+                "cancel"
+              ]
+            }
+          }
+        },
+        "review": {
+          "id": 17,
+          "reply": {
+            "version": 4,
+            "id": 17,
+            "ok": true,
+            "result": {
+              "reviewId": "ae02e6643088407e97d8d75013d53c84",
+              "operationId": "253d2ead34344ede8a41b9af61ccb9fb",
+              "filename": "wrex-0-fd96a9db-a480-46e0-87cf-441097084130.gcode",
+              "printer": {
+                "firmware": "synthetic",
+                "state": "printing"
+              },
+              "action": "cancel",
+              "expiresSeconds": 60,
+              "transferReceiptId": "4810d9cdb6c4436092d7756dd4360ab9"
+            }
+          }
+        },
+        "result": {
+          "id": 18,
+          "reply": {
+            "version": 4,
+            "id": 18,
+            "ok": true,
+            "result": {
+              "filename": "wrex-0-fd96a9db-a480-46e0-87cf-441097084130.gcode",
+              "proof": "matching_cancelled_state",
+              "outcome": "acknowledged"
+            }
+          }
+        }
+      }
+    ],
+    "terminalPoll": {
+      "id": 19,
+      "reply": {
+        "version": 4,
+        "id": 19,
+        "ok": true,
+        "result": {
+          "transferReceiptId": "4810d9cdb6c4436092d7756dd4360ab9",
+          "filename": "wrex-0-fd96a9db-a480-46e0-87cf-441097084130.gcode",
+          "firmware": "synthetic",
+          "state": "cancelled",
+          "sequence": 4,
+          "actions": []
+        }
+      }
+    }
+  },
+  {
+    "provider": "flashforge",
+    "byteSize": 3142,
+    "hello": {
+      "id": 1,
+      "reply": {
+        "version": 4,
+        "id": 1,
+        "ok": true,
+        "result": {
+          "protocol": 4,
+          "mode": "active_control_pilot",
+          "transferEnabled": true,
+          "providers": [
+            "moonraker",
+            "flashforge"
+          ],
+          "actions": [
+            "transfer",
+            "start",
+            "pause",
+            "resume",
+            "cancel"
+          ]
+        }
+      }
+    },
+    "open": {
+      "id": 2,
+      "reply": {
+        "version": 4,
+        "id": 2,
+        "ok": true,
+        "result": {
+          "sessionId": "857874a4fde7423ab99ff13bcdc26de9",
+          "provider": "flashforge",
+          "blocked": []
+        }
+      }
+    },
+    "ticket": {
+      "id": 5,
+      "reply": {
+        "version": 4,
+        "id": 5,
+        "ok": true,
+        "result": {
+          "artifactId": "ca3563ae5cb448ffb15c04d2d1ac98da",
+          "provider": "flashforge",
+          "byteSize": 3142,
+          "sha256": "94ef0349132eccd51787c21df0c056e30a7c8625f0851e4df4bc7f65de8e1283"
+        }
+      }
+    },
+    "transferReview": {
+      "id": 6,
+      "reply": {
+        "version": 4,
+        "id": 6,
+        "ok": true,
+        "result": {
+          "reviewId": "1cadfebc82714ba085bf4e60a625f54b",
+          "operationId": "ca3563ae5cb448ffb15c04d2d1ac98da",
+          "filename": "wrex-0-ca3563ae-5cb4-48ff-b15c-04d2d1ac98da.3mf",
+          "printer": {
+            "firmware": "2.0.0",
+            "state": "standby"
+          },
+          "slice": {
+            "model": "Flashforge Creator 5 Pro",
+            "tools": [
+              {
+                "slot": 1,
+                "material": "PETG",
+                "sliceColor": "#000000",
+                "physicalColor": "#000000",
+                "grams": 2.09
+              },
+              {
+                "slot": 2,
+                "material": "PETG",
+                "sliceColor": "#FFFFFF",
+                "physicalColor": "#FFFFFF",
+                "grams": 0.19
+              },
+              {
+                "slot": 3,
+                "material": "PETG",
+                "sliceColor": "#FF0000",
+                "physicalColor": "#FF0000",
+                "grams": 0.1
+              }
+            ],
+            "total": 2.38,
+            "warnings": [],
+            "nozzle": null,
+            "material": null
+          },
+          "byteSize": 3142,
+          "sha256": "94ef0349132eccd51787c21df0c056e30a7c8625f0851e4df4bc7f65de8e1283",
+          "expiresSeconds": 180,
+          "requiresPhysicalColorConfirmation": false
+        }
+      }
+    },
+    "transferResult": {
+      "id": 7,
+      "reply": {
+        "version": 4,
+        "id": 7,
+        "ok": true,
+        "result": {
+          "outcome": "acknowledged",
+          "filename": "wrex-0-ca3563ae-5cb4-48ff-b15c-04d2d1ac98da.3mf",
+          "proof": "unique_catalog_metadata",
+          "transferReceiptId": "e4c6df4e766a411fa525a92a5f2ddc93"
+        }
+      }
+    },
+    "startReview": {
+      "id": 8,
+      "reply": {
+        "version": 4,
+        "id": 8,
+        "ok": true,
+        "result": {
+          "reviewId": "ef7b1882ce0546029b7f71d2e9b6e206",
+          "operationId": "6746750589dd49c18bcf20c79687337a",
+          "filename": "wrex-0-ca3563ae-5cb4-48ff-b15c-04d2d1ac98da.3mf",
+          "printer": {
+            "firmware": "2.0.0",
+            "state": "standby"
+          },
+          "startOptions": {
+            "bedLeveling": true,
+            "flowCalibration": false
+          },
+          "expiresSeconds": 60,
+          "transferReceiptId": "e4c6df4e766a411fa525a92a5f2ddc93"
+        }
+      }
+    },
+    "startResult": {
+      "id": 9,
+      "reply": {
+        "version": 4,
+        "id": 9,
+        "ok": true,
+        "result": {
+          "filename": "wrex-0-ca3563ae-5cb4-48ff-b15c-04d2d1ac98da.3mf",
+          "proof": "matching_printing_state",
+          "outcome": "acknowledged"
+        }
+      }
+    },
+    "startOperation": "6746750589dd49c18bcf20c79687337a",
+    "startOptions": {
+      "bedLeveling": true,
+      "flowCalibration": false
+    },
+    "controls": [
+      {
+        "action": "pause",
+        "operationId": "8a4da476bd9843a084ee25c24bd8a39f",
+        "poll": {
+          "id": 10,
+          "reply": {
+            "version": 4,
+            "id": 10,
+            "ok": true,
+            "result": {
+              "transferReceiptId": "e4c6df4e766a411fa525a92a5f2ddc93",
+              "filename": "wrex-0-ca3563ae-5cb4-48ff-b15c-04d2d1ac98da.3mf",
+              "firmware": "2.0.0",
+              "state": "printing",
+              "sequence": 1,
+              "actions": [
+                "pause",
+                "cancel"
+              ]
+            }
+          }
+        },
+        "review": {
+          "id": 11,
+          "reply": {
+            "version": 4,
+            "id": 11,
+            "ok": true,
+            "result": {
+              "reviewId": "285837ef987446018df5766b92c16840",
+              "operationId": "8a4da476bd9843a084ee25c24bd8a39f",
+              "filename": "wrex-0-ca3563ae-5cb4-48ff-b15c-04d2d1ac98da.3mf",
+              "printer": {
+                "firmware": "2.0.0",
+                "state": "printing"
+              },
+              "action": "pause",
+              "expiresSeconds": 60,
+              "transferReceiptId": "e4c6df4e766a411fa525a92a5f2ddc93"
+            }
+          }
+        },
+        "result": {
+          "id": 12,
+          "reply": {
+            "version": 4,
+            "id": 12,
+            "ok": true,
+            "result": {
+              "filename": "wrex-0-ca3563ae-5cb4-48ff-b15c-04d2d1ac98da.3mf",
+              "proof": "matching_paused_state",
+              "outcome": "acknowledged"
+            }
+          }
+        }
+      },
+      {
+        "action": "resume",
+        "operationId": "1b29890683ce493bb465e02c0edb13ef",
+        "poll": {
+          "id": 13,
+          "reply": {
+            "version": 4,
+            "id": 13,
+            "ok": true,
+            "result": {
+              "transferReceiptId": "e4c6df4e766a411fa525a92a5f2ddc93",
+              "filename": "wrex-0-ca3563ae-5cb4-48ff-b15c-04d2d1ac98da.3mf",
+              "firmware": "2.0.0",
+              "state": "paused",
+              "sequence": 2,
+              "actions": [
+                "resume",
+                "cancel"
+              ]
+            }
+          }
+        },
+        "review": {
+          "id": 14,
+          "reply": {
+            "version": 4,
+            "id": 14,
+            "ok": true,
+            "result": {
+              "reviewId": "b5607a51f586486a98c37fb7a58ef21f",
+              "operationId": "1b29890683ce493bb465e02c0edb13ef",
+              "filename": "wrex-0-ca3563ae-5cb4-48ff-b15c-04d2d1ac98da.3mf",
+              "printer": {
+                "firmware": "2.0.0",
+                "state": "paused"
+              },
+              "action": "resume",
+              "expiresSeconds": 60,
+              "transferReceiptId": "e4c6df4e766a411fa525a92a5f2ddc93"
+            }
+          }
+        },
+        "result": {
+          "id": 15,
+          "reply": {
+            "version": 4,
+            "id": 15,
+            "ok": true,
+            "result": {
+              "filename": "wrex-0-ca3563ae-5cb4-48ff-b15c-04d2d1ac98da.3mf",
+              "proof": "matching_printing_state",
+              "outcome": "acknowledged"
+            }
+          }
+        }
+      },
+      {
+        "action": "cancel",
+        "operationId": "a06428acb49c4f2ea400b9401721d804",
+        "poll": {
+          "id": 16,
+          "reply": {
+            "version": 4,
+            "id": 16,
+            "ok": true,
+            "result": {
+              "transferReceiptId": "e4c6df4e766a411fa525a92a5f2ddc93",
+              "filename": "wrex-0-ca3563ae-5cb4-48ff-b15c-04d2d1ac98da.3mf",
+              "firmware": "2.0.0",
+              "state": "printing",
+              "sequence": 3,
+              "actions": [
+                "pause",
+                "cancel"
+              ]
+            }
+          }
+        },
+        "review": {
+          "id": 17,
+          "reply": {
+            "version": 4,
+            "id": 17,
+            "ok": true,
+            "result": {
+              "reviewId": "4986054975e847729531240b88794397",
+              "operationId": "a06428acb49c4f2ea400b9401721d804",
+              "filename": "wrex-0-ca3563ae-5cb4-48ff-b15c-04d2d1ac98da.3mf",
+              "printer": {
+                "firmware": "2.0.0",
+                "state": "printing"
+              },
+              "action": "cancel",
+              "expiresSeconds": 60,
+              "transferReceiptId": "e4c6df4e766a411fa525a92a5f2ddc93"
+            }
+          }
+        },
+        "result": {
+          "id": 18,
+          "reply": {
+            "version": 4,
+            "id": 18,
+            "ok": true,
+            "result": {
+              "filename": "wrex-0-ca3563ae-5cb4-48ff-b15c-04d2d1ac98da.3mf",
+              "proof": "matching_cancelled_state",
+              "outcome": "acknowledged"
+            }
+          }
+        }
+      }
+    ],
+    "terminalPoll": {
+      "id": 19,
+      "reply": {
+        "version": 4,
+        "id": 19,
+        "ok": true,
+        "result": {
+          "transferReceiptId": "e4c6df4e766a411fa525a92a5f2ddc93",
+          "filename": "wrex-0-ca3563ae-5cb4-48ff-b15c-04d2d1ac98da.3mf",
+          "firmware": "2.0.0",
+          "state": "cancelled",
+          "sequence": 4,
+          "actions": []
+        }
+      }
+    }
+  }
+]

@@ -205,3 +205,131 @@ TEST_CASE("WREX supervised start binds receipt, immutable transfer and explicit 
         CHECK_THROWS(start_result(bad_started, review));
     }
 }
+
+TEST_CASE("WREX v4 active controls require a separate opt-in handshake", "[WrexLocalProtocol]")
+{
+    const Json h = {{"protocol", 4}, {"mode", "active_control_pilot"}, {"transferEnabled", true},
+                    {"providers", {"moonraker", "flashforge"}},
+                    {"actions", {"transfer", "start", "pause", "resume", "cancel"}}};
+    CHECK_NOTHROW(active_pilot_hello(h));
+    CHECK_THROWS(hello(h));
+    CHECK_THROWS(transfer_hello(h));
+    CHECK_THROWS(start_pilot_hello(h));
+    auto bad = h; bad["transferEnabled"] = false;
+    CHECK_THROWS(active_pilot_hello(bad));
+    bad = h; bad["actions"].push_back("manual_motion");
+    CHECK_THROWS(active_pilot_hello(bad));
+    bad = h; bad["actions"] = {"transfer", "start", "pause", "resume"};
+    CHECK_THROWS(active_pilot_hello(bad));
+    bad = h; bad["protocol"] = 3;
+    CHECK_THROWS(active_pilot_hello(bad));
+    bad = h; bad["mode"] = "transfer_start_pilot";
+    CHECK_THROWS(active_pilot_hello(bad));
+    CHECK(reply("{\"version\":4,\"id\":1,\"ok\":true,\"result\":{}}\n", 1, 4).is_object());
+    CHECK_THROWS(reply("{\"version\":4,\"id\":1,\"ok\":true,\"result\":{}}\n", 1, 3));
+    CHECK_THROWS(reply("{\"version\":3,\"id\":1,\"ok\":true,\"result\":{}}\n", 1, 4));
+    CHECK_THROWS(reply("{\"version\":4,\"id\":1,\"ok\":false,\"error\":\"review_pending\"}\n", 1, 4));
+}
+
+TEST_CASE("WREX active state evidence is correlated to the original start and monotonic polls", "[WrexLocalProtocol]")
+{
+    const std::string receipt(32, 'a'), artifact(32, 'b');
+    for (const std::string provider : {"moonraker", "flashforge"}) {
+        const Json started = {{"transferReceiptId", receipt}, {"filename", transfer_filename(artifact, provider)},
+                              {"printer", {{"firmware", "known-firmware"}, {"state", "standby"}}}};
+        const Json poll = {{"transferReceiptId", receipt}, {"filename", started.at("filename")},
+                           {"firmware", "known-firmware"}, {"sequence", 1}, {"state", "printing"},
+                           {"actions", {"pause", "cancel"}}};
+        CHECK_NOTHROW(active_poll_result(poll, started, 1, "printing"));
+        CHECK(active_action_allowed(poll, "pause"));
+        CHECK(active_action_allowed(poll, "cancel"));
+        CHECK_FALSE(active_action_allowed(poll, "resume"));
+        CHECK_FALSE(active_action_allowed(poll, "start"));
+        CHECK_THROWS(active_poll_result(poll, started, 2, "printing"));
+        CHECK_THROWS(active_poll_result(poll, started, 0, "printing"));
+        CHECK_THROWS(active_poll_result(poll, started, 1, "paused"));
+        auto bad = poll; bad["sequence"] = 1.0;
+        CHECK_THROWS(active_poll_result(bad, started, 1, "printing"));
+        bad = poll; bad["sequence"] = true;
+        CHECK_THROWS(active_poll_result(bad, started, 1, "printing"));
+        bad = poll; bad["transferReceiptId"] = std::string(32, 'c');
+        CHECK_THROWS(active_poll_result(bad, started, 1, "printing"));
+        bad = poll; bad["filename"] = "external.gcode";
+        CHECK_THROWS(active_poll_result(bad, started, 1, "printing"));
+        bad = poll; bad["firmware"] = "changed";
+        CHECK_THROWS(active_poll_result(bad, started, 1, "printing"));
+        bad = poll; bad["actions"].push_back("resume");
+        CHECK_THROWS(active_poll_result(bad, started, 1, "printing"));
+        bad = poll; bad["actions"] = {"cancel", "pause"};
+        CHECK_THROWS(active_poll_result(bad, started, 1, "printing"));
+        bad = poll; bad["reconnect"] = true;
+        CHECK_THROWS(active_poll_result(bad, started, 1, "printing"));
+        bad = poll; bad["state"] = "standby";
+        CHECK_THROWS(active_poll_result(bad, started, 1, "printing"));
+        auto paused = poll; paused["state"] = "paused"; paused["sequence"] = 2;
+        paused["actions"] = {"resume", "cancel"};
+        CHECK_NOTHROW(active_poll_result(paused, started, 2, "paused"));
+        CHECK_THROWS(active_poll_result(paused, started, 2, "printing"));
+        CHECK(active_action_allowed(paused, "resume"));
+        CHECK(active_action_allowed(paused, "cancel"));
+        CHECK_FALSE(active_action_allowed(paused, "pause"));
+        for (const std::string state : {"unavailable", "complete", "cancelled"}) {
+            auto terminal = paused; terminal["state"] = state; terminal["actions"] = Json::array();
+            CHECK_NOTHROW(active_poll_result(terminal, started, 2, "paused"));
+            CHECK_FALSE(active_action_allowed(terminal, "cancel"));
+            CHECK_FALSE(active_action_allowed(terminal, "resume"));
+            terminal["actions"] = {"resume"};
+            CHECK_THROWS(active_poll_result(terminal, started, 2, "paused"));
+        }
+    }
+}
+
+TEST_CASE("WREX pause resume and cancel require exact individual review and corresponding observed outcome", "[WrexLocalProtocol]")
+{
+    const std::string receipt(32, 'a'), artifact(32, 'b'), operation(32, 'c'), review_id(32, 'd');
+    for (const std::string action : {"pause", "resume", "cancel"}) {
+        const std::string state = action == "resume" ? "paused" : "printing";
+        const Json observed = {{"transferReceiptId", receipt}, {"filename", transfer_filename(artifact, "moonraker")},
+                               {"firmware", "known-firmware"}, {"sequence", 1}, {"state", state},
+                               {"actions", active_actions(state)}};
+        const Json review = {{"reviewId", review_id}, {"operationId", operation}, {"filename", observed.at("filename")},
+                             {"printer", {{"firmware", "known-firmware"}, {"state", state}}},
+                             {"action", action}, {"expiresSeconds", 60}, {"transferReceiptId", receipt}};
+        CHECK_NOTHROW(active_control_review(review, observed, operation, action));
+        auto bad = review; bad["reviewId"] = operation;
+        CHECK_THROWS(active_control_review(bad, observed, operation, action));
+        bad = review; bad["operationId"] = artifact;
+        CHECK_THROWS(active_control_review(bad, observed, operation, action));
+        bad = review; bad["action"] = action == "pause" ? "resume" : "pause";
+        CHECK_THROWS(active_control_review(bad, observed, operation, action));
+        bad = review; bad["filename"] = "external.gcode";
+        CHECK_THROWS(active_control_review(bad, observed, operation, action));
+        bad = review; bad["transferReceiptId"] = artifact;
+        CHECK_THROWS(active_control_review(bad, observed, operation, action));
+        bad = review; bad["printer"]["firmware"] = "changed";
+        CHECK_THROWS(active_control_review(bad, observed, operation, action));
+        bad = review; bad["printer"]["state"] = state == "printing" ? "paused" : "printing";
+        CHECK_THROWS(active_control_review(bad, observed, operation, action));
+        bad = review; bad["expiresSeconds"] = 180;
+        CHECK_THROWS(active_control_review(bad, observed, operation, action));
+        bad = review; bad["command"] = "raw";
+        CHECK_THROWS(active_control_review(bad, observed, operation, action));
+        auto terminal = observed; terminal["state"] = "complete"; terminal["actions"] = Json::array();
+        CHECK_THROWS(active_control_review(review, terminal, operation, action));
+        const Json result = {{"outcome", "acknowledged"}, {"filename", observed.at("filename")},
+                             {"proof", "matching_" + active_result_state(action) + "_state"}};
+        CHECK_NOTHROW(active_control_result(result, review));
+        bad = result; bad["filename"] = "other.gcode";
+        CHECK_THROWS(active_control_result(bad, review));
+        bad = result; bad["proof"] = action == "resume" ? "matching_paused_state" : "matching_printing_state";
+        CHECK_THROWS(active_control_result(bad, review));
+        bad = result; bad["outcome"] = "uncertain";
+        CHECK_THROWS(active_control_result(bad, review));
+        bad["proof"] = nullptr;
+        CHECK_NOTHROW(active_control_result(bad, review));
+        bad["outcome"] = "not_sent";
+        CHECK_NOTHROW(active_control_result(bad, review));
+        bad["outcome"] = "complete";
+        CHECK_THROWS(active_control_result(bad, review));
+    }
+}

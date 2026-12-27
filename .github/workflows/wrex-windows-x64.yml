@@ -155,19 +155,12 @@ jobs:
       - name: Install compiler cache
         id: ccache-install
         if: ${{ inputs.compiler_cache != 'off' }}
-        continue-on-error: true
-        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24, upstream also uses this action
-        with:
-          install: binary
-          max-size: 3G
-          restore: false
-          save: false
-          job-summary: ''
+        shell: pwsh
+        run: .\scripts\wrex_install_ccache.ps1
 
       - name: Identify compatible compiler cache
         id: ccache-key
         if: steps.ccache-install.outcome == 'success'
-        continue-on-error: true
         shell: pwsh
         env:
           DEPS_KEY: ${{ needs.dependencies.outputs.deps-key }}
@@ -189,7 +182,6 @@ jobs:
       - name: Restore compatible compiler objects
         id: ccache-restore
         if: steps.ccache-key.outcome == 'success'
-        continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ github.workspace }}/.ccache
@@ -199,7 +191,6 @@ jobs:
       - name: Prepare compiler cache
         id: ccache-ready
         if: steps.ccache-restore.outcome == 'success'
-        continue-on-error: true
         shell: pwsh
         run: |
           # Set explicit values after restore and use conservative defaults:
@@ -231,7 +222,7 @@ jobs:
           if ($env:CACHE_READY -eq 'success') {
             $cacheMode = 'ccache'
           } elseif ($env:CACHE_REQUEST -ne 'off') {
-            Write-Warning 'Compiler cache setup did not complete; building without it.'
+            throw 'Compiler cache was requested but setup did not complete. Fix setup or explicitly dispatch with compiler_cache=off.'
           }
           Write-Host "Native build compiler cache: $cacheMode"
           $timer = [System.Diagnostics.Stopwatch]::StartNew()

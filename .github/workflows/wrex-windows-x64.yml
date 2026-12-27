@@ -5,6 +5,14 @@ name: WREX-S Windows x64
 
 on:
   workflow_dispatch:
+    inputs:
+      compiler_cache:
+        description: 'Compiler object cache (off = clean compiler build)'
+        type: choice
+        default: ccache
+        options:
+          - ccache
+          - 'off'
 
 permissions:
   contents: read
@@ -142,19 +150,139 @@ jobs:
       - name: Set up Visual Studio build tools
         uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57
 
-      - name: Build upstream slicer and unit tests
+      # Use the upstream compiler-launcher support; never restore a full CMake
+      # build directory. This keeps the package and test binaries current.
+      - name: Install compiler cache
+        id: ccache-install
+        if: ${{ inputs.compiler_cache != 'off' }}
+        continue-on-error: true
+        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24, upstream also uses this action
+        with:
+          install: binary
+          max-size: 3G
+          restore: false
+          save: false
+          job-summary: ''
+
+      - name: Identify compatible compiler cache
+        id: ccache-key
+        if: steps.ccache-install.outcome == 'success'
+        continue-on-error: true
         shell: pwsh
+        env:
+          DEPS_KEY: ${{ needs.dependencies.outputs.deps-key }}
+        run: |
+          $ccache = Get-Command ccache.exe -CommandType Application -ErrorAction Stop
+          ccache --version
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot execute ccache.' }
+          # The dependency key includes the image, CMake/Ninja, and dependency
+          # inputs. The binary hash also partitions incompatible ccache versions.
+          # Do not key on the entire source revision; ccache hashes each compile.
+          $binaryHash = (Get-FileHash $ccache.Source -Algorithm SHA256).Hash.ToLowerInvariant()
+          if (-not $env:DEPS_KEY -or -not $env:ImageVersion) {
+            throw 'Compiler cache compatibility identity is incomplete.'
+          }
+          $prefix = "wrex-s-ccache-v1-x64-clang-release-$env:DEPS_KEY-$binaryHash-"
+          "prefix=$prefix" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          "key=$prefix$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      - name: Restore compatible compiler objects
+        id: ccache-restore
+        if: steps.ccache-key.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ steps.ccache-key.outputs.key }}
+          restore-keys: ${{ steps.ccache-key.outputs.prefix }}
+
+      - name: Prepare compiler cache
+        id: ccache-ready
+        if: steps.ccache-restore.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          # Set explicit values after restore and use conservative defaults:
+          # no relaxed header/time-macro checks or credential-bearing caches.
+          $env:CCACHE_DIR = Join-Path $env:GITHUB_WORKSPACE '.ccache'
+          $env:CCACHE_MAXSIZE = '3G'
+          $env:CCACHE_COMPILERCHECK = 'content'
+          $env:CCACHE_SLOPPINESS = ''
+          New-Item -ItemType Directory -Force $env:CCACHE_DIR | Out-Null
+          ccache --zero-stats
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot reset compiler cache statistics.' }
+          ccache --show-config
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect compiler cache configuration.' }
+          foreach ($name in @('CCACHE_DIR', 'CCACHE_MAXSIZE', 'CCACHE_COMPILERCHECK', 'CCACHE_SLOPPINESS')) {
+            "$name=$([Environment]::GetEnvironmentVariable($name))" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          }
+
+      - name: Build upstream slicer and unit tests
+        id: native-build
+        shell: pwsh
+        env:
+          CACHE_READY: ${{ steps.ccache-ready.outcome }}
+          CACHE_REQUEST: ${{ inputs.compiler_cache }}
         run: |
           cmake --version
           ninja --version
           $deps = (Join-Path $env:GITHUB_WORKSPACE 'deps/build').Replace('\', '/')
-          .\build_win.bat -s --tests -i --arch x64 --config release --build-dir build --deps-dir $deps -l -x
-          if ($LASTEXITCODE -ne 0) { throw 'Slicer build failed.' }
+          $cacheMode = 'off'
+          if ($env:CACHE_READY -eq 'success') {
+            $cacheMode = 'ccache'
+          } elseif ($env:CACHE_REQUEST -ne 'off') {
+            Write-Warning 'Compiler cache setup did not complete; building without it.'
+          }
+          Write-Host "Native build compiler cache: $cacheMode"
+          $timer = [System.Diagnostics.Stopwatch]::StartNew()
+          $buildExit = -1
+          try {
+            .\build_win.bat -s --tests -i --arch x64 --config release --build-dir build --deps-dir $deps -l -x --cache $cacheMode
+            $buildExit = $LASTEXITCODE
+            if ($buildExit -ne 0) { throw 'Slicer build failed.' }
+          } finally {
+            $timer.Stop()
+            $elapsed = [Math]::Round($timer.Elapsed.TotalSeconds, 2)
+            [ordered]@{
+              requested_cache = $env:CACHE_REQUEST
+              compiler_cache = $cacheMode
+              native_build_seconds = $elapsed
+              exit_code = $buildExit
+              source_commit = $env:GITHUB_SHA
+              runner_image = $env:ImageVersion
+            } | ConvertTo-Json | Set-Content 'compiler-build-timing.json' -Encoding utf8
+            "Native compile/install: $elapsed seconds; compiler cache: $cacheMode; exit: $buildExit" |
+              Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Record compiler cache statistics
+        if: always() && steps.ccache-ready.outcome == 'success'
+        id: ccache-stats
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $stats = ccache --show-stats
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read compiler cache statistics.' }
+          $stats | Tee-Object -FilePath 'compiler-cache-stats.txt' | Write-Host
+          @('### Compiler cache statistics', '', '~~~text') + $stats + @('~~~', '') |
+            Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          ccache --cleanup
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot clean up compiler cache.' }
 
       - name: Run upstream unit tests
         shell: bash
         timeout-minutes: 30
         run: scripts/run_unit_tests.sh build/tests Release
+
+      # A native build that passes compilation can provide useful objects even
+      # if a later unit test fails. Never save a failed/partial native build.
+      - name: Save compiled object cache
+        if: always() && !cancelled() && steps.native-build.outcome == 'success' && steps.ccache-stats.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ steps.ccache-key.outputs.key }}
 
       - name: Generate packaged system preset caches
         id: package-presets
@@ -333,6 +461,8 @@ jobs:
             cli-smoke/result.txt
             cli-smoke/output/result.json
             ctest_results.xml
+            compiler-build-timing.json
+            compiler-cache-stats.txt
             build/CMakeCache.txt
             build/CMakeFiles/CMakeConfigureLog.yaml
             build/tests/Testing/Temporary/*.log

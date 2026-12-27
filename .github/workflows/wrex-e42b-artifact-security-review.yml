@@ -1,0 +1,126 @@
+name: WREX-S E4.2b artifact security review (no execution)
+on:
+  push:
+    branches:
+      - wrex/security-e42b-artifact-audit
+permissions:
+  actions: read
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      EXPECTED_SHA256: b7ed4bd181e1a7a21df376dd2e5c1552e667d1258bee873ee74a58ed4d0d0d51
+      EXPECTED_SOURCE: cc4732a4777dcfe39d54e6eab38ce7a16fa1e7b8
+      EXPECTED_RUN: "52122105515"
+      EXPECTED_ARTIFACT: "17985823217"
+      EXPECTED_SIZE: "205062295"
+    steps:
+      - name: Verify exact artifact identity and download immutable ZIP
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wrex-artifact-review"
+          mkdir -m 700 "$work"
+          endpoint="https://api.github.com/repos/Wrexus9/WREX-S/actions/artifacts/$EXPECTED_ARTIFACT"
+          curl --fail --silent --show-error --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$endpoint" -o "$work/metadata.json"
+          python - "$work/metadata.json" <<'PY'
+          import json, os, sys
+          info = json.load(open(sys.argv[1]))
+          assert str(info["id"]) == os.environ["EXPECTED_ARTIFACT"]
+          assert str(info["workflow_run"]["id"]) == os.environ["EXPECTED_RUN"]
+          assert info["workflow_run"]["head_sha"] == os.environ["EXPECTED_SOURCE"]
+          assert info["expired"] is False
+          assert str(info["size_in_bytes"]) == os.environ["EXPECTED_SIZE"]
+          assert info["digest"] == "sha256:" + os.environ["EXPECTED_SHA256"]
+          print("Artifact metadata matches pinned identity, source, size and digest.")
+          PY
+          curl --fail --silent --show-error --location --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$endpoint/zip" -o "$work/artifact.zip"
+          test "$(stat -c %s "$work/artifact.zip")" = "$EXPECTED_SIZE"
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$work/artifact.zip" | sha256sum --check --strict
+      - name: Safely extract untrusted ZIP without executing contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - "$RUNNER_TEMP/wrex-artifact-review" <<'PY'
+          import pathlib, shutil, stat, sys, zipfile
+          root = pathlib.Path(sys.argv[1])
+          dest = root / "payload"
+          dest.mkdir(mode=0o700)
+          seen = set()
+          size = count = 0
+          with zipfile.ZipFile(root / "artifact.zip") as archive:
+              members = archive.infolist()
+              assert 0 < len(members) <= 50000
+              for entry in members:
+                  name = entry.filename
+                  assert name and "\\" not in name and ":" not in name and "\x00" not in name
+                  rel = pathlib.PurePosixPath(name)
+                  assert rel.parts and not rel.is_absolute() and all(p not in ("", ".", "..") for p in rel.parts)
+                  key = rel.as_posix().casefold()
+                  assert key not in seen
+                  seen.add(key)
+                  kind = stat.S_IFMT(entry.external_attr >> 16)
+                  assert kind in (0, stat.S_IFDIR, stat.S_IFREG)
+                  assert not entry.flag_bits & 1
+                  assert entry.file_size <= 512 * 1024**2
+                  size += entry.file_size
+                  assert size <= 2 * 1024**3
+                  if entry.is_dir():
+                      continue
+                  path = dest.joinpath(*rel.parts)
+                  path.parent.mkdir(parents=True, exist_ok=True)
+                  with archive.open(entry) as src, path.open("xb") as out:
+                      shutil.copyfileobj(src, out, 1024**2)
+                  assert path.stat().st_size == entry.file_size
+                  path.chmod(0o600)
+                  count += 1
+          assert count > 0
+          print(f"CRC-checked {count} files, {size} uncompressed bytes; no archive content executed.")
+          (root / "extracted-count.txt").write_text(str(count))
+          PY
+      - name: Install ClamAV and refresh official malware signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clamav clamav-freshclam
+          sudo systemctl stop clamav-freshclam.service || true
+          sudo freshclam --stdout
+          clamscan --version
+      - name: Scan original archive and all extracted files (fail closed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wrex-artifact-review"
+          set +e
+          clamscan --recursive --infected --official-db-only=yes --alert-exceeds-max=yes --alert-encrypted=yes --max-filesize=512M --max-scansize=2048M --max-files=50000 --max-recursion=32 --max-scantime=300000 --log="$work/scan.log" "$work/artifact.zip" "$work/payload"
+          status=$?
+          set -e
+          {
+            echo '## WREX-S E4.2b security review'
+            echo "Artifact ID: $EXPECTED_ARTIFACT"
+            echo "SHA-256: $EXPECTED_SHA256"
+            echo "ClamAV: $(clamscan --version)"
+            echo "Extracted files: $(cat "$work/extracted-count.txt")"
+            echo "Scan exit: $status"
+            echo 'A scan with no detections is only one source of evidence, not a declaration of safety.'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Detection, scanning limit, or scan failure. Do not run or release this package."
+            exit 1
+          fi
+          python - "$work/scan.log" "$work/extracted-count.txt" <<'PY'
+          import pathlib, re, sys
+          text = pathlib.Path(sys.argv[1]).read_text()
+          count = int(pathlib.Path(sys.argv[2]).read_text())
+          scanned = re.findall(r"^Scanned files:\s*(\d+)\s*$", text, re.M)
+          infected = re.findall(r"^Infected files:\s*(\d+)\s*$", text, re.M)
+          errors = re.findall(r"^Total errors:\s*(\d+)\s*$", text, re.M)
+          assert len(scanned) == 1 and int(scanned[0]) >= count + 1, "Incomplete scan"
+          assert infected == ["0"] and all(int(e) == 0 for e in errors)
+          print("No detections reported; independently investigate browser warning before continuing physical tests.")
+          PY

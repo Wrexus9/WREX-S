@@ -333,3 +333,136 @@ TEST_CASE("WREX pause resume and cancel require exact individual review and corr
         CHECK_THROWS(active_control_result(bad, review));
     }
 }
+
+TEST_CASE("WREX outcome review uses an explicit v5 handshake without new printer commands", "[WrexLocalProtocol]")
+{
+    const Json greeting = {{"protocol", 5}, {"mode", "outcome_review_pilot"}, {"transferEnabled", true},
+        {"providers", {"moonraker", "flashforge"}}, {"actions", {"transfer", "start", "pause", "resume", "cancel"}}};
+    CHECK_NOTHROW(outcome_pilot_hello(greeting));
+    CHECK_THROWS(hello(greeting));
+    CHECK_THROWS(transfer_hello(greeting));
+    CHECK_THROWS(start_pilot_hello(greeting));
+    CHECK_THROWS(active_pilot_hello(greeting));
+    auto bad = greeting; bad["protocol"] = 4; bad["mode"] = "active_control_pilot";
+    CHECK_NOTHROW(active_pilot_hello(bad));
+    CHECK_THROWS(outcome_pilot_hello(bad));
+    bad = greeting; bad["transferEnabled"] = false;
+    CHECK_THROWS(outcome_pilot_hello(bad));
+    bad = greeting; bad["actions"].push_back("reconcile");
+    CHECK_THROWS(outcome_pilot_hello(bad));
+    bad = greeting; bad["stockWriteAllowed"] = false;
+    CHECK_THROWS(outcome_pilot_hello(bad));
+    const auto frame = Json{{"version", 5}, {"id", 77}, {"ok", true}, {"result", greeting}}.dump() + "\n";
+    CHECK_NOTHROW(outcome_pilot_hello(reply(frame, 77, 5)));
+    CHECK_THROWS(reply(frame, 78, 5));
+    CHECK_THROWS(reply(frame, 77, 4));
+}
+
+TEST_CASE("WREX outcome evidence binds reviews and accepts only read-only correlated estimates", "[WrexLocalProtocol]")
+{
+    const std::string artifact(32, 'a'), receipt(32, 'b'), operation(32, 'c'), hash(64, 'd');
+    for (const std::string provider : {"moonraker", "flashforge"}) {
+        const bool flash = provider == "flashforge";
+        const Json printer = {{"firmware", "known-firmware"}, {"state", "standby"}};
+        const Json tools = flash ? Json::array({
+            {{"slot", 1}, {"material", "PETG"}, {"sliceColor", "#000000"}, {"physicalColor", "#1B1b1B"}, {"grams", 2.44}},
+            {{"slot", 3}, {"material", "PETG"}, {"sliceColor", "#FF0000"}, {"physicalColor", "#F82D29"}, {"grams", .14}}}) : Json::array();
+        const Json transfer = {{"filename", transfer_filename(artifact, provider)}, {"sha256", hash},
+            {"printer", printer}, {"slice", {{"material", flash ? Json(nullptr) : Json("PETG")}, {"tools", tools}}}};
+        const Json start = {{"filename", transfer.at("filename")}, {"operationId", operation},
+            {"transferReceiptId", receipt}, {"printer", printer}};
+        const Json pending = {{"transferReceiptId", receipt}, {"filename", transfer.at("filename")},
+            {"firmware", printer.at("firmware")}, {"startOperationId", operation}, {"sha256", hash},
+            {"sequence", 1}, {"inventoryApplied", false}, {"state", "observing"}, {"method", nullptr},
+            {"minutes", nullptr}, {"centigrams", nullptr}, {"material", nullptr}, {"slots", Json::array()},
+            {"jobKey", nullptr}, {"reason", "waiting_for_terminal"}, {"evidence", nullptr}};
+        CHECK_NOTHROW(outcome_poll_result(pending, transfer, start, 1, provider, true));
+        CHECK_NOTHROW(outcome_poll_result(pending, transfer, start, 1, provider, false));
+        CHECK_THROWS(outcome_poll_result(pending, transfer, start, 2, provider, true));
+        CHECK_THROWS(outcome_poll_result(pending, transfer, start, 0, provider, true));
+        CHECK_THROWS(outcome_poll_result(pending, transfer, start, 1, "other", true));
+        auto bad = pending; bad["inventoryApplied"] = true;
+        CHECK_THROWS(outcome_poll_result(bad, transfer, start, 1, provider, true));
+        bad = pending; bad["inventoryApplied"] = 0;
+        CHECK_THROWS(outcome_poll_result(bad, transfer, start, 1, provider, true));
+        bad = pending; bad["spoolId"] = "spool";
+        CHECK_THROWS(outcome_poll_result(bad, transfer, start, 1, provider, true));
+        bad = pending; bad["reason"] = "cancelled";
+        CHECK_THROWS(outcome_poll_result(bad, transfer, start, 1, provider, true));
+        bad["state"] = "manual_review";
+        CHECK_NOTHROW(outcome_poll_result(bad, transfer, start, 1, provider, true));
+        CHECK_NOTHROW(outcome_poll_result(bad, transfer, start, 1, provider, false));
+        bad["centigrams"] = 10;
+        CHECK_THROWS(outcome_poll_result(bad, transfer, start, 1, provider, false));
+
+        for (const auto* key : {"transferReceiptId", "filename", "firmware", "startOperationId", "sha256"}) {
+            bad = pending; bad[key] = "other";
+            CHECK_THROWS(outcome_poll_result(bad, transfer, start, 1, provider, true));
+        }
+        auto outcome = pending;
+        outcome["state"] = "inspection_required";
+        outcome["reason"] = nullptr;
+        outcome["minutes"] = 8;
+        outcome["sequence"] = 2;
+        outcome["centigrams"] = flash ? 258 : 500;
+        if (flash) {
+            outcome["method"] = "sliced_estimate";
+            outcome["slots"] = Json::array({
+                {{"slot", 1}, {"material", "PETG"}, {"physicalColor", "#1B1b1B"}, {"centigrams", 244}},
+                {{"slot", 3}, {"material", "PETG"}, {"physicalColor", "#F82D29"}, {"centigrams", 14}}});
+            outcome["evidence"] = {{"liveLayerObserved", true}, {"terminalSamples", 2}, {"totalLayers", 16}};
+        } else {
+            outcome["method"] = "reported_length_ratio";
+            outcome["material"] = "PETG";
+            outcome["jobKey"] = "job_01:1760000000.5";
+            outcome["evidence"] = {{"reportedLengthMm", 250}, {"slicedLengthMm", 500}, {"slicedGrams", 10}};
+        }
+        CHECK_NOTHROW(outcome_poll_result(outcome, transfer, start, 2, provider, true));
+        CHECK_THROWS(outcome_poll_result(outcome, transfer, start, 2, provider, false));
+        CHECK_THROWS(outcome_poll_result(outcome, transfer, start, 1, provider, true));
+        CHECK_THROWS(outcome_poll_result(outcome, transfer, start, 2, flash ? "moonraker" : "flashforge", true));
+        bad = outcome; bad["reason"] = "cancelled";
+        CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+        bad = outcome; bad["state"] = "complete";
+        CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+        bad = outcome; bad["centigrams"] = 0;
+        CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+        bad = outcome; bad["centigrams"] = 100;
+        CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+        bad = outcome; bad["minutes"] = 1.5;
+        CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+        bad = outcome; bad["evidence"]["stockId"] = 1;
+        CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+        if (flash) {
+            bad = outcome; bad["evidence"]["terminalSamples"] = 1;
+            CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+            bad = outcome; bad["evidence"]["liveLayerObserved"] = false;
+            CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+            bad = outcome; bad["evidence"]["totalLayers"] = 0;
+            CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+            bad = outcome; bad["slots"][0]["physicalColor"] = "#000000";
+            CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+            bad = outcome; bad["slots"][0]["material"] = "PLA";
+            CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+            bad = outcome; bad["slots"][0]["slot"] = 3;
+            CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+            bad = outcome; bad["slots"][0]["centigrams"] = 243; bad["slots"][1]["centigrams"] = 15;
+            CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+            bad = outcome; bad["slots"][0]["spoolId"] = "spool";
+            CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+            bad = outcome; bad["slots"].erase(1);
+            CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+        } else {
+            bad = outcome; bad["evidence"]["slicedLengthMm"] = 0;
+            CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+            bad = outcome; bad["evidence"]["slicedGrams"] = -10;
+            CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+            bad = outcome; bad["evidence"]["reportedLengthMm"] = 249;
+            CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+            bad = outcome; bad["material"] = "PLA";
+            CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+            bad = outcome; bad["jobKey"] = "some/path:1";
+            CHECK_THROWS(outcome_poll_result(bad, transfer, start, 2, provider, true));
+        }
+    }
+}

@@ -1,8 +1,9 @@
 #pragma once
 
-// WREX-C stdio: v1 observation, v2 transfer-only, v3 supervised start, v4 active controls.
+// WREX-C stdio: v1 observation, v2 transfer-only, v3 supervised start, v4 active controls, v5 outcome review.
 // No transport, credentials or application state live here.
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -54,7 +55,7 @@ inline Json reply(const std::string& frame, std::uint32_t id, std::uint32_t vers
         return true;
     };
     const auto envelope = Json::parse(frame, callback);
-    if ((version == 2 || version == 3 || version == 4) && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
+    if ((version == 2 || version == 3 || version == 4 || version == 5) && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
         integer_is(envelope.at("version"), version) && integer_is(envelope.at("id"), id) &&
         envelope.at("ok").is_boolean() && envelope.at("ok") == false) {
         static const std::set<std::string> errors{"review_pending", "review_artifact", "review_unreachable",
@@ -149,6 +150,16 @@ inline void active_pilot_hello(const Json& v)
 {
     require(exact_keys(v, {"protocol", "mode", "transferEnabled", "providers", "actions"}) &&
         integer_is(v.at("protocol"), 4) && v.at("mode") == "active_control_pilot" &&
+        v.at("transferEnabled").is_boolean() && v.at("transferEnabled") == true &&
+        v.at("providers") == Json::array({"moonraker", "flashforge"}) &&
+        v.at("actions") == Json::array({"transfer", "start", "pause", "resume", "cancel"}));
+}
+
+// The separate v5 capability cannot be inferred from a v4 greeting.
+inline void outcome_pilot_hello(const Json& v)
+{
+    require(exact_keys(v, {"protocol", "mode", "transferEnabled", "providers", "actions"}) &&
+        integer_is(v.at("protocol"), 5) && v.at("mode") == "outcome_review_pilot" &&
         v.at("transferEnabled").is_boolean() && v.at("transferEnabled") == true &&
         v.at("providers") == Json::array({"moonraker", "flashforge"}) &&
         v.at("actions") == Json::array({"transfer", "start", "pause", "resume", "cancel"}));
@@ -341,6 +352,132 @@ inline void active_control_result(const Json& v, const Json& review)
     else
         require((v.at("outcome") == "uncertain" || v.at("outcome") == "not_sent") &&
                 v.at("proof").is_null());
+}
+
+inline bool outcome_positive_number(const Json& value, double maximum)
+{
+    return value.is_number() && bounded_number(value, 0, maximum) && value.get<double>() > 0;
+}
+
+inline double outcome_round(double value)
+{
+    // Match the companion's nonnegative half-up semantics exactly, without
+    // a value + 0.5 rounding twice just below a half-integer boundary.
+    const auto whole = std::floor(value);
+    return whole + (value - whole >= 0.5 ? 1. : 0.);
+}
+
+inline bool outcome_job_key(const Json& key)
+{
+    if (!key.is_string() || !bounded_text(key, 120)) return false;
+    const auto& value = key.get_ref<const std::string&>();
+    const auto colon = value.find(':');
+    if (colon == std::string::npos || colon == 0 || colon > 80 || colon + 1 == value.size())
+        return false;
+    if (!std::all_of(value.begin(), value.begin() + colon, [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-';
+    })) return false;
+    // Job identity contains one positive numeric start timestamp and no
+    // additional fields, paths, command text, or account identifiers.
+    bool dot = false, nonzero = false;
+    for (std::size_t i = colon + 1; i < value.size(); ++i) {
+        const char c = value[i];
+        if (c == '.') {
+            if (dot || i == colon + 1 || i == value.size() - 1) return false;
+            dot = true;
+        } else {
+            if (c < '0' || c > '9') return false;
+            nonzero |= c != '0';
+        }
+    }
+    return nonzero;
+}
+
+inline bool outcome_reason(const Json& reason, bool observing)
+{
+    static const std::set<std::string> waiting{"waiting_for_terminal", "waiting_for_history",
+        "waiting_for_live_layer", "confirming_completion"};
+    static const std::set<std::string> review{"interrupted", "cancelled", "fault",
+        "history_invalid", "metadata_invalid", "mapping_changed", "unverified_start",
+        "invalid_evidence", "uncertain_control", "terminal_unverified"};
+    return reason.is_string() &&
+        (observing ? waiting : review).count(reason.get<std::string>()) == 1;
+}
+
+// Outcome evidence is NOT an inventory transaction or a print-completion
+// authorization. The caller must have separately validated the preceding
+// transfer/start reviews and an acknowledged start. Only after a correlated
+// active-poll "complete" may the native client accept an inspection candidate.
+inline void outcome_poll_result(const Json& v, const Json& transferred_review, const Json& started_review,
+                                std::uint32_t sequence, const std::string& provider, bool allow_inspection)
+{
+    require(provider == "moonraker" || provider == "flashforge");
+    require(exact_keys(v, {"transferReceiptId", "filename", "firmware", "startOperationId", "sha256",
+        "sequence", "inventoryApplied", "state", "method", "minutes", "centigrams", "material",
+        "slots", "jobKey", "reason", "evidence"}) &&
+        hex_id(v.at("transferReceiptId"), 32) && v.at("transferReceiptId") == started_review.at("transferReceiptId") &&
+        v.at("filename") == started_review.at("filename") && v.at("filename") == transferred_review.at("filename") &&
+        v.at("firmware") == started_review.at("printer").at("firmware") &&
+        v.at("firmware") == transferred_review.at("printer").at("firmware") &&
+        hex_id(v.at("startOperationId"), 32) && v.at("startOperationId") == started_review.at("operationId") &&
+        hex_id(v.at("sha256"), 64) && v.at("sha256") == transferred_review.at("sha256") &&
+        sequence > 0 && integer_is(v.at("sequence"), sequence) &&
+        v.at("inventoryApplied").is_boolean() && v.at("inventoryApplied") == false &&
+        v.at("slots").is_array());
+    if (v.at("state") == "observing" || v.at("state") == "manual_review") {
+        require(outcome_reason(v.at("reason"), v.at("state") == "observing") &&
+            v.at("method").is_null() && v.at("minutes").is_null() && v.at("centigrams").is_null() &&
+            v.at("material").is_null() && v.at("slots").empty() && v.at("jobKey").is_null() &&
+            v.at("evidence").is_null());
+        return;
+    }
+    require(allow_inspection && v.at("state") == "inspection_required" && v.at("reason").is_null() &&
+        v.at("minutes").is_number_integer() && bounded_number(v.at("minutes"), 0, 1000000) &&
+        v.at("centigrams").is_number_integer() && outcome_positive_number(v.at("centigrams"), 10000000));
+    const auto& plan = transferred_review.at("slice");
+    const auto& evidence = v.at("evidence");
+    if (provider == "moonraker") {
+        require(v.at("method") == "reported_length_ratio" &&
+            v.at("material").is_string() && !v.at("material").get_ref<const std::string&>().empty() &&
+            v.at("material") == plan.at("material") && v.at("slots").empty() &&
+            outcome_job_key(v.at("jobKey")) &&
+            exact_keys(evidence, {"reportedLengthMm", "slicedLengthMm", "slicedGrams"}) &&
+            outcome_positive_number(evidence.at("reportedLengthMm"), 1e9) &&
+            evidence.at("slicedLengthMm").is_number() && bounded_number(evidence.at("slicedLengthMm"), .01, 1e9) &&
+            evidence.at("slicedGrams").is_number() && bounded_number(evidence.at("slicedGrams"), .01, 100000));
+        const double estimate = evidence.at("slicedGrams").get<double>() * evidence.at("reportedLengthMm").get<double>() /
+            evidence.at("slicedLengthMm").get<double>() * 100.;
+        require(std::isfinite(estimate) && outcome_round(estimate) == v.at("centigrams").get<double>());
+    } else {
+        require(v.at("method") == "sliced_estimate" && v.at("material").is_null() && v.at("jobKey").is_null() &&
+            v.at("slots").size() == plan.at("tools").size() && !v.at("slots").empty() &&
+            v.at("slots").size() <= 4 &&
+            exact_keys(evidence, {"liveLayerObserved", "terminalSamples", "totalLayers"}) &&
+            evidence.at("liveLayerObserved").is_boolean() && evidence.at("liveLayerObserved") == true &&
+            integer_is(evidence.at("terminalSamples"), 2) &&
+            evidence.at("totalLayers").is_number_integer() &&
+            bounded_number(evidence.at("totalLayers"), 1, 1e6));
+        std::set<int> seen;
+        std::uint32_t total = 0;
+        for (const auto& slot : v.at("slots")) {
+            require(exact_keys(slot, {"slot", "material", "physicalColor", "centigrams"}) &&
+                slot.at("slot").is_number_integer() && bounded_number(slot.at("slot"), 1, 4) &&
+                seen.insert(slot.at("slot").get<int>()).second &&
+                slot.at("material").is_string() && !slot.at("material").get_ref<const std::string&>().empty() &&
+                rgb(slot.at("physicalColor")) && slot.at("centigrams").is_number_integer() &&
+                outcome_positive_number(slot.at("centigrams"), 10000000));
+            const auto& tools = plan.at("tools");
+            const auto original = std::find_if(tools.begin(), tools.end(), [&](const Json& tool) {
+                return tool.at("slot") == slot.at("slot");
+            });
+            require(original != tools.end() && original->at("material") == slot.at("material") &&
+                original->at("physicalColor") == slot.at("physicalColor") &&
+                outcome_round(original->at("grams").get<double>() * 100.) == slot.at("centigrams").get<double>());
+            total += slot.at("centigrams").get<std::uint32_t>();
+        }
+        require(integer_is(v.at("centigrams"), total));
+    }
 }
 
 // Return only verified, read-only display fields; reject uncorrelated or

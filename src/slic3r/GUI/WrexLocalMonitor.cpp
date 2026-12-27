@@ -72,10 +72,10 @@ private:
 
 class Child {
 public:
-    explicit Child(const std::filesystem::path& root, const std::atomic<bool>& stop, bool transfer = false, bool start_pilot = false, bool active_pilot = false) :
-        m_stop(stop), m_version(active_pilot ? 4 : start_pilot ? 3 : transfer ? 2 : 1)
+    explicit Child(const std::filesystem::path& root, const std::atomic<bool>& stop, bool transfer = false, bool start_pilot = false, bool active_pilot = false, bool outcome_pilot = false) :
+        m_stop(stop), m_version(outcome_pilot ? 5 : active_pilot ? 4 : start_pilot ? 3 : transfer ? 2 : 1)
     {
-        require((!start_pilot || transfer) && (!active_pilot || start_pilot));
+        require((!start_pilot || transfer) && (!active_pilot || start_pilot) && (!outcome_pilot || active_pilot));
         const auto exe = root / L".venv" / L"Scripts" / L"python.exe";
         const auto script = root / (transfer ? L"control_bridge.py" : L"local_bridge.py");
         require(root.is_absolute() && root.root_name().wstring().size() == 2 &&
@@ -83,7 +83,7 @@ public:
                 std::filesystem::is_regular_file(script) && !m_stop);
         // No shell, no PATH lookup, no credentials in the command line or
         // environment. -E/-s ignore Python environment and user site packages.
-        std::wstring command = L"\"" + exe.wstring() + L"\" -E -s -B \"" + script.wstring() + L"\" --stdio" + (active_pilot ? L" --native-active-pilot" : start_pilot ? L" --native-start-pilot" : transfer ? L" --native-transfer" : L"");
+        std::wstring command = L"\"" + exe.wstring() + L"\" -E -s -B \"" + script.wstring() + L"\" --stdio" + (outcome_pilot ? L" --native-outcome-pilot" : active_pilot ? L" --native-active-pilot" : start_pilot ? L" --native-start-pilot" : transfer ? L" --native-transfer" : L"");
         SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
         Handle in_child, out_child;
         require(CreatePipe(in_child.put(), m_input.put(), &security, 65536) != FALSE);
@@ -121,9 +121,11 @@ public:
         }
     }
 
-    Json request(const char* op, const Json& args, bool closing = false)
+    Json request(const char* op, const Json& args, bool closing = false,
+                 std::chrono::steady_clock::time_point deadline_cap = {})
     {
-        require(m_id < 2147483647 && !m_stop);
+        require(m_id < 2147483647 && !m_stop &&
+            (deadline_cap == std::chrono::steady_clock::time_point{} || std::chrono::steady_clock::now() < deadline_cap));
         const auto id = ++m_id;
         auto data = Json{{"version", m_version}, {"id", id}, {"op", op}, {"args", args}}.dump() + '\n';
         // At most one outstanding request. The total request fits easily
@@ -133,9 +135,11 @@ public:
         require(WriteFile(m_input.get(), data.data(), DWORD(data.size()), &written, nullptr) != FALSE &&
                 written == data.size());
         SecureZeroMemory(data.data(), data.size());
-        const auto deadline = std::chrono::steady_clock::now() + (closing ? 2s : (m_version >= 2 && std::string(op) == "hello" ? 270s :
+        auto deadline = std::chrono::steady_clock::now() + (closing ? 2s : (m_version >= 2 && std::string(op) == "hello" ? 270s :
             (m_version >= 2 && std::string(op) == "execute" ? 180s :
-            (m_version == 4 && std::string(op) == "active_poll" ? 12s : 40s))));
+            (m_version >= 4 && (std::string(op) == "active_poll" || std::string(op) == "outcome_poll") ? 12s : 40s))));
+        if (deadline_cap != std::chrono::steady_clock::time_point{})
+            deadline = (std::min)(deadline, deadline_cap);
         std::string frame;
         while (std::chrono::steady_clock::now() < deadline && !m_stop) {
             DWORD available = 0;
@@ -171,9 +175,10 @@ struct Config {
     std::filesystem::path file;
     bool start_pilot = false;
     bool active_pilot = false;
+    bool outcome_pilot = false;
 };
 
-enum class Status { Idle, Connecting, Connected, Offline, Passed, Failed, Stopped, Reviewing, Reviewed, Sending, Transferred, Uncertain, NotSent, Rejected, StartReady, StartReviewing, StartReviewed, Starting, Started, StartUncertain, StartNotSent, StartRejected, ActiveReady, ActiveReviewing, ActiveReviewed, ActiveSending, ActiveTerminal, ActiveLost, ActiveNotSent, ActiveUncertain, ActiveDisconnected };
+enum class Status { Idle, Connecting, Connected, Offline, Passed, Failed, Stopped, Reviewing, Reviewed, Sending, Transferred, Uncertain, NotSent, Rejected, StartReady, StartReviewing, StartReviewed, Starting, Started, StartUncertain, StartNotSent, StartRejected, ActiveReady, ActiveReviewing, ActiveReviewed, ActiveSending, ActiveTerminal, ActiveLost, ActiveNotSent, ActiveUncertain, ActiveDisconnected, OutcomeObserving, OutcomeInspection, OutcomeManual };
 struct Reading {
     Status status = Status::Idle;
     Json data;
@@ -237,7 +242,8 @@ public:
         m_stop = true;
         if (m_thread.joinable()) m_thread.join();
         if (m_active_phase) {
-            if (reading().status != Status::ActiveUncertain)
+            const auto status = reading().status;
+            if (status != Status::ActiveUncertain && status != Status::OutcomeInspection && status != Status::OutcomeManual)
                 set(Status::ActiveDisconnected, Json{{"filename", m_start_filename}, {"proof", nullptr}});
         } else set(Status::Stopped);
     }
@@ -258,7 +264,7 @@ public:
         try {
             m_thread = std::thread([this, config = std::move(config)]() mutable {
                 try {
-                    Child child(config.root, m_stop, config.transfer, config.start_pilot, config.active_pilot);
+                    Child child(config.root, m_stop, config.transfer, config.start_pilot, config.active_pilot, config.outcome_pilot);
                     if (config.transfer) {
                         run_transfer(child, config);
                     } else {
@@ -336,7 +342,8 @@ private:
         auto greeting = child.request("hello", Json::object());
         if (greeting.contains("transferEnabled") && greeting.at("transferEnabled") == false)
             throw ControlRejected("windows_gate_failed");
-        if (config.active_pilot) active_pilot_hello(greeting);
+        if (config.outcome_pilot) outcome_pilot_hello(greeting);
+        else if (config.active_pilot) active_pilot_hello(greeting);
         else if (config.start_pilot) start_pilot_hello(greeting);
         else transfer_hello(greeting);
         auto args = Json{{"provider", config.provider}, {"address", config.address},
@@ -476,6 +483,12 @@ private:
             m_active_phase = true;
             m_confirm = false;
             run_active(child, session, transfer_review, review);
+            // Never grant control again after a terminal observation. The v5
+            // capability only extends the original lease for read-only evidence.
+            const auto terminal = reading();
+            if (config.outcome_pilot && !m_stop && terminal.status == Status::ActiveTerminal)
+                run_outcome(child, session, transfer_review, review, config.provider,
+                    terminal.data.at("state") == "complete");
         } else {
             set(started.at("outcome") == "acknowledged" ? Status::Started :
                 (started.at("outcome") == "not_sent" ? Status::StartNotSent : Status::StartUncertain), started);
@@ -618,6 +631,60 @@ private:
         }
     }
 
+    // This read-only stage cannot prepare/start/control a job, claim completion
+    // or apply inventory. Waiting is bounded and no reconnect/adoption is allowed.
+    void run_outcome(Child& child, const std::string& session, const Json& transferred_review,
+                     const Json& started_review, const std::string& provider, bool allow_inspection)
+    {
+        m_confirm = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_active_request.clear();
+            m_active_observed_at = {};
+        }
+        const auto local_status = [&](const char* reason) {
+            // A local lack of validated evidence is not a bridge assertion.
+            return Json{{"filename", started_review.at("filename")}, {"reason", reason}, {"inventoryApplied", false}};
+        };
+        set(Status::OutcomeObserving, local_status("waiting_for_terminal"));
+        const auto deadline = std::chrono::steady_clock::now() + 60s;
+        std::uint32_t sequence = 0;
+        try {
+            while (!m_stop && std::chrono::steady_clock::now() < deadline) {
+                auto result = child.request("outcome_poll", Json{{"sessionId", session},
+                    {"transferReceiptId", started_review.at("transferReceiptId")}}, false, deadline);
+                outcome_poll_result(result, transferred_review, started_review, ++sequence, provider, allow_inspection);
+                if (m_stop || std::chrono::steady_clock::now() >= deadline) break;
+                if (result.at("state") == "inspection_required") {
+                    set(Status::OutcomeInspection, std::move(result));
+                    return;
+                }
+                if (result.at("state") == "manual_review") {
+                    set(Status::OutcomeManual, std::move(result));
+                    return;
+                }
+                // A cancelled job cannot become a completion candidate; even
+                // an observing response is insufficient reason to wait longer.
+                if (!allow_inspection) {
+                    set(Status::OutcomeManual, local_status("cancelled"));
+                    return;
+                }
+                set(Status::OutcomeObserving, std::move(result));
+                const auto next = std::chrono::steady_clock::now() + 2s;
+                while (!m_stop && std::chrono::steady_clock::now() < next &&
+                       std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::sleep_for(20ms);
+            }
+            set(Status::OutcomeManual, local_status(m_stop ? "interrupted" : "terminal_unverified"));
+        } catch (...) {
+            set(Status::OutcomeManual, local_status(m_stop ? "interrupted" :
+                std::chrono::steady_clock::now() >= deadline ? "terminal_unverified" : "invalid_evidence"));
+            // A failed reply may leave an outstanding request or invalid
+            // framing. Destroy the child instead of sending another request.
+            m_stop = true;
+        }
+    }
+
     void set(Status status, Json data = nullptr) {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_reading = {status, std::move(data)};
@@ -727,6 +794,58 @@ wxString display_active_review(const Json& v)
         display(v.at("printer").at("firmware")), display(v.at("printer").at("state")));
 }
 
+wxString outcome_reason_text(const Json& reason)
+{
+    if (reason == "waiting_for_terminal") return _L("Waiting for a correlated terminal observation.");
+    if (reason == "waiting_for_history") return _L("Waiting for matching completed printer history.");
+    if (reason == "waiting_for_live_layer") return _L("Live layer evidence has not yet been established.");
+    if (reason == "confirming_completion") return _L("Waiting for a second matching terminal sample.");
+    if (reason == "interrupted") return _L("Observation interrupted. Completion is not verified.");
+    if (reason == "cancelled") return _L("Print was cancelled. This is not completion evidence.");
+    if (reason == "fault") return _L("Printer fault or error. Inspect the printer.");
+    if (reason == "history_invalid") return _L("Printer history does not establish the linked job outcome.");
+    if (reason == "metadata_invalid") return _L("Slice or reported usage metadata is invalid.");
+    if (reason == "mapping_changed") return _L("Original physical material or slot mapping changed.");
+    if (reason == "unverified_start") return _L("Exact linked start was not established.");
+    if (reason == "uncertain_control") return _L("A control operation is uncertain. Inspect the printer.");
+    if (reason == "terminal_unverified") return _L("Terminal evidence could not be verified in the review window.");
+    return _L("Evidence missing, malformed, uncorrelated or bridge unavailable.");
+}
+
+wxString display_outcome(const Reading& reading)
+{
+    const auto& v = reading.data;
+    wxString text = wxString::Format(_L("Linked remote job: %s"), display(v.at("filename")));
+    if (reading.status == Status::OutcomeInspection) {
+        if (v.at("method") == "reported_length_ratio") {
+            text += "\n" + _L("Estimate method: reported filament length / sliced length × sliced grams.");
+            text += "\n" + wxString::Format(_L("Material: %s"), display(v.at("material")));
+            const auto& e = v.at("evidence");
+            text += "\n" + wxString::Format(_L("Reported length: %s mm; sliced length: %s mm; sliced mass: %s g"),
+                display(e.at("reportedLengthMm")), display(e.at("slicedLengthMm")), display(e.at("slicedGrams")));
+        } else {
+            text += "\n" + _L("Estimate method: original sliced per-slot usage, not measured consumption.");
+            for (const auto& slot : v.at("slots"))
+                text += "\n" + wxString::Format(_L("Slot %d: %s %s — %s g"), slot.at("slot").get<int>(),
+                    display(slot.at("material")), display(slot.at("physicalColor")),
+                    wxString::Format("%.2f", slot.at("centigrams").get<double>() / 100.));
+            text += "\n" + _L("Live layer observed; two matching full-layer terminal samples.");
+        }
+        text += "\n" + wxString::Format(_L("Reported duration: %d min; estimated total: %s g"),
+            v.at("minutes").get<int>(), wxString::Format("%.2f", v.at("centigrams").get<double>() / 100.));
+        text += "\n" + _L("Inspection required: inspect the physical result and printer before deciding the outcome.");
+        text += "\n" + wxString::Format(_L("Firmware / software: %s\nReviewed SHA-256: %s"),
+            display(v.at("firmware")), display(v.at("sha256")));
+        if (!v.at("jobKey").is_null())
+            text += "\n" + wxString::Format(_L("Printer history identity: %s"), display(v.at("jobKey")));
+    } else {
+        text += "\n" + outcome_reason_text(v.at("reason"));
+        text += "\n" + _L("No validated usage estimate is available.");
+    }
+    text += "\n" + _L("No inventory applied. No spool assignment. Not authorization to mark a print complete.");
+    return text;
+}
+
 class MonitorDialog : public wxDialog {
 public:
     explicit MonitorDialog(wxWindow* parent) :
@@ -735,7 +854,7 @@ public:
     {
         auto* outer = new wxBoxSizer(wxVERTICAL);
         auto* description = new wxStaticText(this, wxID_ANY,
-            _L("Select a trusted WREX-C installation. Read-only by default; optional transfer, supervised start, and linked active-job control pilots. No website or automatic inventory changes."));
+            _L("Select a trusted WREX-C installation. Read-only by default; optional transfer, supervised start, linked active-job controls and completion evidence. No website or automatic inventory changes."));
         description->Wrap(560);
         outer->Add(description, 0, wxALL | wxEXPAND, 10);
         auto* fields = new wxFlexGridSizer(2, 8, 8);
@@ -766,6 +885,8 @@ public:
         add(_L("Start pilot"), m_pilot);
         m_active_pilot = new wxCheckBox(this, wxID_ANY, _L("Enable linked pause / resume / cancel (pilot; accepted E4.3a required)"));
         add(_L("Active controls"), m_active_pilot);
+        m_outcome_pilot = new wxCheckBox(this, wxID_ANY, _L("Enable completion evidence (pilot; accepted E4.3b required)"));
+        add(_L("Outcome review"), m_outcome_pilot);
         m_file = new wxFilePickerCtrl(this, wxID_ANY, wxEmptyString, _L("Select an exported sliced file"),
             _L("Exported slices (*.gcode;*.3mf)|*.gcode;*.3mf"), wxDefaultPosition, wxDefaultSize,
             wxFLP_OPEN | wxFLP_FILE_MUST_EXIST | wxFLP_USE_TEXTCTRL);
@@ -825,14 +946,22 @@ public:
             if (!m_transfer->GetValue()) {
                 m_pilot->SetValue(false);
                 m_active_pilot->SetValue(false);
+                m_outcome_pilot->SetValue(false);
             }
             m_handoff->SetValue(false); update();
         });
         m_pilot->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
-            if (!m_pilot->GetValue()) m_active_pilot->SetValue(false);
+            if (!m_pilot->GetValue()) {
+                m_active_pilot->SetValue(false);
+                m_outcome_pilot->SetValue(false);
+            }
             m_handoff->SetValue(false); update();
         });
-        m_active_pilot->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { m_handoff->SetValue(false); update(); });
+        m_active_pilot->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
+            if (!m_active_pilot->GetValue()) m_outcome_pilot->SetValue(false);
+            m_handoff->SetValue(false); update();
+        });
+        m_outcome_pilot->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { m_handoff->SetValue(false); update(); });
         for (auto* option : {m_bed, m_flow})
             option->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { update(); });
         m_send->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
@@ -940,6 +1069,9 @@ private:
         if (!test && m_transfer->GetValue() && m_pilot->GetValue() && m_active_pilot->GetValue() &&
             wxMessageBox(_L("I have accepted E4.3a supervised start on this exact physical printer. I will remain present and test each operation individually. The active pilot can only control its own freshly started print; use the printer panel if the link or outcome is uncertain. Continue?"),
                 _L("Opt in to active-job control pilot"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) != wxYES) return;
+        if (!test && m_transfer->GetValue() && m_pilot->GetValue() && m_active_pilot->GetValue() && m_outcome_pilot->GetValue() &&
+            wxMessageBox(_L("I have accepted E4.3b supervised active controls on this exact printer. I will supervise and inspect the result. Completion evidence is a read-only usage estimate, not physical print-completion authorization; no spool assignment or inventory change. Continue?"),
+                _L("Opt in to standalone outcome review"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) != wxYES) return;
         const bool flash = m_provider->GetSelection() == 1;
         Config cfg{std::filesystem::path(m_root->GetPath().ToStdWstring()), flash ? "flashforge" : "moonraker",
                    test ? "" : m_address->GetValue().ToStdString(wxConvUTF8),
@@ -947,7 +1079,8 @@ private:
                    !test && flash ? m_code->GetValue().ToStdString(wxConvUTF8) : "", test,
                    !test && m_transfer->GetValue(), std::filesystem::path(m_file->GetPath().ToStdWstring()),
                    !test && m_transfer->GetValue() && m_pilot->GetValue(),
-                   !test && m_transfer->GetValue() && m_pilot->GetValue() && m_active_pilot->GetValue()};
+                   !test && m_transfer->GetValue() && m_pilot->GetValue() && m_active_pilot->GetValue(),
+                   !test && m_transfer->GetValue() && m_pilot->GetValue() && m_active_pilot->GetValue() && m_outcome_pilot->GetValue()};
         m_bed->SetSelection(0);
         m_flow->SetSelection(0);
         if (!test) m_code->Clear();
@@ -965,6 +1098,7 @@ private:
         m_pilot->Enable(!busy && transfer);
         const bool active_pilot = pilot && m_active_pilot->GetValue();
         m_active_pilot->Enable(!busy && pilot);
+        m_outcome_pilot->Enable(!busy && active_pilot);
         m_file->Enable(!busy && transfer);
         m_start->SetLabel(transfer ? _L("Review slice and printer") : _L("Connect"));
         m_provider->Enable(!busy);
@@ -1019,6 +1153,9 @@ private:
         case Status::ActiveNotSent: status = _L("Reviewed action declined, not sent or expired — use printer panel"); break;
         case Status::ActiveUncertain: status = _L("Active operation outcome uncertain — inspect printer; no retry"); break;
         case Status::ActiveDisconnected: status = _L("Disconnected — no cancellation issued by disconnect; use printer panel"); break;
+        case Status::OutcomeObserving: status = _L("Awaiting read-only terminal evidence — all printer controls disabled"); break;
+        case Status::OutcomeInspection: status = _L("Completion evidence ready — physical inspection required; no stock deduction"); break;
+        case Status::OutcomeManual: status = _L("Manual review required — no validated completion estimate; no stock deduction"); break;
         case Status::Uncertain: status = _L("Outcome uncertain — inspect printer. No automatic retry."); break;
         case Status::NotSent: status = _L("Review expired or transfer not sent"); break;
         case Status::Rejected: status = _L("Review rejected — no transfer authorized"); break;
@@ -1071,6 +1208,14 @@ private:
             ((reading.status == Status::Rejected || reading.status == Status::StartRejected) &&
              reading.data.contains("error") && reading.data.at("error") == "review_pending"))
             output += "\n" + _L("Inspect the printer and use the WREX-C pilot's pending-operation review before trying again.");
+        if (reading.status == Status::OutcomeObserving || reading.status == Status::OutcomeInspection ||
+            reading.status == Status::OutcomeManual)
+            output = display_outcome(reading);
+        else if (m_outcome_pilot->GetValue() &&
+            (reading.status == Status::ActiveLost || reading.status == Status::ActiveNotSent ||
+             reading.status == Status::ActiveUncertain || reading.status == Status::ActiveDisconnected ||
+             reading.status == Status::StartUncertain || reading.status == Status::StartNotSent))
+            output += "\n" + _L("No validated completion evidence. Manual inspection required. No inventory applied.");
         if (m_output->GetValue() != output) m_output->ChangeValue(output);
     }
     MonitorWorker m_worker;
@@ -1078,7 +1223,7 @@ private:
     wxDirPickerCtrl* m_root{};
     wxChoice *m_provider{}, *m_bed{}, *m_flow{};
     wxTextCtrl *m_address{}, *m_serial{}, *m_code{}, *m_output{};
-    wxCheckBox *m_handoff{}, *m_transfer{}, *m_pilot{}, *m_active_pilot{};
+    wxCheckBox *m_handoff{}, *m_transfer{}, *m_pilot{}, *m_active_pilot{}, *m_outcome_pilot{};
     wxFilePickerCtrl* m_file{};
     wxButton *m_test{}, *m_start{}, *m_stop{}, *m_send{}, *m_close{}, *m_review_start{}, *m_execute_start{};
     wxButton *m_review_pause{}, *m_review_resume{}, *m_review_cancel{}, *m_execute_active{};

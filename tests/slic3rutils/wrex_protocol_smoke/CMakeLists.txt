@@ -25,3 +25,11 @@ target_compile_features(wrex_active_wire_replay PRIVATE cxx_std_17)
 target_include_directories(wrex_active_wire_replay PRIVATE "${WREX_ROOT}/src" "${NLOHMANN_INCLUDE}")
 add_test(NAME wrex_active_wire_replay COMMAND wrex_active_wire_replay
     "${CMAKE_CURRENT_LIST_DIR}/active_wire_fixture.json")
+
+# The v5 offline outcome replay checks exact completion/usage evidence, while
+# asserting that inventory was never applied by the bridge.
+add_executable(wrex_outcome_wire_replay outcome_wire_replay.cpp)
+target_compile_features(wrex_outcome_wire_replay PRIVATE cxx_std_17)
+target_include_directories(wrex_outcome_wire_replay PRIVATE "${WREX_ROOT}/src" "${NLOHMANN_INCLUDE}")
+add_test(NAME wrex_outcome_wire_replay COMMAND wrex_outcome_wire_replay
+    "${CMAKE_CURRENT_LIST_DIR}/outcome_wire_fixture.json")

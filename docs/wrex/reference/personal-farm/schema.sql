@@ -14,8 +14,9 @@ CREATE TABLE adjustment (
  id TEXT PRIMARY KEY, spool_id TEXT NOT NULL REFERENCES spool(id),
  kind TEXT NOT NULL CHECK(kind IN ('addition','refill','correction')),
  delta_mg INTEGER NOT NULL CHECK(typeof(delta_mg)='integer' AND delta_mg<>0),
- CHECK(kind='correction' OR delta_mg>0), note TEXT NOT NULL,
- created_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+ note TEXT NOT NULL,
+ created_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ CHECK(kind='correction' OR delta_mg>0)
 );
 CREATE TABLE job (
  id TEXT PRIMARY KEY, name TEXT NOT NULL, slice_hash TEXT NOT NULL CHECK(length(slice_hash)=64),

@@ -57,7 +57,7 @@ jobs:
               assert 0 < len(members) <= 50000
               for entry in members:
                   name = entry.filename
-                  assert name and "\\" not in name and ":" not in name and "\x00" not in name
+                  assert name and "\\" not in name and ":" not in name and all(ord(c) >= 32 and ord(c) != 127 for c in name)
                   rel = pathlib.PurePosixPath(name)
                   assert rel.parts and not rel.is_absolute() and all(p not in ("", ".", "..") for p in rel.parts)
                   key = rel.as_posix().casefold()
@@ -91,15 +91,16 @@ jobs:
           sudo systemctl stop clamav-freshclam.service || true
           sudo freshclam --stdout
           clamscan --version
-      - name: Scan original archive and all extracted files (fail closed)
+      - name: Scan archive and establish per-file coverage (fail closed)
         shell: bash
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/wrex-artifact-review"
           set +e
-          clamscan --recursive --infected --official-db-only=yes --alert-exceeds-max=yes --alert-encrypted=yes --max-filesize=512M --max-scansize=2048M --max-files=50000 --max-recursion=32 --max-scantime=300000 --log="$work/scan.log" "$work/artifact.zip" "$work/payload"
+          clamscan --recursive --disable-cache --official-db-only=yes --alert-exceeds-max=yes --alert-encrypted=yes --max-filesize=512M --max-scansize=2048M --max-files=50000 --max-recursion=32 --max-scantime=300000 "$work/artifact.zip" "$work/payload" > "$work/scan.log" 2>&1
           status=$?
           set -e
+          tail -n 18 "$work/scan.log"
           {
             echo '## WREX-S E4.2b security review'
             echo "Artifact ID: $EXPECTED_ARTIFACT"
@@ -110,17 +111,43 @@ jobs:
             echo 'A scan with no detections is only one source of evidence, not a declaration of safety.'
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$status" -ne 0 ]; then
+            grep -F ' FOUND' "$work/scan.log" || true
             echo "::error::Detection, scanning limit, or scan failure. Do not run or release this package."
             exit 1
           fi
-          python - "$work/scan.log" "$work/extracted-count.txt" <<'PY'
-          import pathlib, re, sys
-          text = pathlib.Path(sys.argv[1]).read_text()
-          count = int(pathlib.Path(sys.argv[2]).read_text())
+          python - "$work" <<'PY'
+          import json, pathlib, re, sys
+          work = pathlib.Path(sys.argv[1])
+          payload = work / "payload"
+          text = (work / "scan.log").read_text()
+          expected = {str(p): p.stat().st_size for p in payload.rglob("*") if p.is_file()}
+          assert len(expected) == int((work / "extracted-count.txt").read_text())
+          expected[str(work / "artifact.zip")] = (work / "artifact.zip").stat().st_size
+          results = {}
+          for line in text.splitlines():
+              path, sep, outcome = line.rpartition(": ")
+              if sep and path in expected:
+                  assert path not in results, "Duplicate per-file result"
+                  results[path] = outcome
+          missing = []
+          empty = []
+          ok = 0
+          for path, size in expected.items():
+              found = results.get(path)
+              rel = str(pathlib.Path(path).relative_to(work))
+              if size == 0 and found == "Empty file":
+                  empty.append(rel)
+              elif size > 0 and found == "OK":
+                  ok += 1
+              else:
+                  missing.append({"path": rel, "bytes": size, "result": found})
+          print("Exact per-file results: " + json.dumps({"nonempty_ok": ok, "zero_byte": empty, "unaccounted": missing}, ensure_ascii=True))
           scanned = re.findall(r"^Scanned files:\s*(\d+)\s*$", text, re.M)
           infected = re.findall(r"^Infected files:\s*(\d+)\s*$", text, re.M)
           errors = re.findall(r"^Total errors:\s*(\d+)\s*$", text, re.M)
-          assert len(scanned) == 1 and int(scanned[0]) >= count + 1, "Incomplete scan"
+          assert not missing, "Unaccounted file result"
+          assert len(scanned) == 1 and int(scanned[0]) >= ok, "Incomplete scan of nonempty files"
           assert infected == ["0"] and all(int(e) == 0 for e in errors)
-          print("No detections reported; independently investigate browser warning before continuing physical tests.")
+          assert ok + len(empty) == len(expected)
+          print("Every nonempty file and ZIP has a reported clean result; zero-byte files separately accounted for. No detections reported. The browser warning still requires independent assessment.")
           PY

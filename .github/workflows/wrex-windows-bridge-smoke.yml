@@ -20,14 +20,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: nlohmann/json
-          ref: v3.11.3
+          ref: 9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03 # v3.11.3
           path: wrex-json-dependency
           persist-credentials: false
       - name: Verify header, prepare synthetic child
         shell: pwsh
         run: |
           $header = 'wrex-json-dependency/single_include/nlohmann/json.hpp'
-          if ((Get-FileHash $header -Algorithm SHA256).Hash.ToLowerInvariant() -ne '9bea4c8066ef4a1c206b2be5a36302f8926f7fdc6087af5d20b417d0cf103ea6') { throw 'Unexpected pinned JSON header' }
+          # Windows Git may convert LF to CRLF. Hash the normalized source.
+          python -c "import hashlib, pathlib, sys; data=pathlib.Path(sys.argv[1]).read_bytes().replace(bytes([13,10]), bytes([10])); sys.exit(0 if hashlib.sha256(data).hexdigest() == '9bea4c8066ef4a1c206b2be5a36302f8926f7fdc6087af5d20b417d0cf103ea6' else 1)" $header
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected pinned JSON header' }
           $fixture = Join-Path $env:RUNNER_TEMP 'Wrex Bridge Fixture'
           New-Item -ItemType Directory -Path $fixture -Force | Out-Null
           python -m venv (Join-Path $fixture '.venv')

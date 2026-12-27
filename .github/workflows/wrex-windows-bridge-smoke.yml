@@ -1,0 +1,46 @@
+name: WREX Windows bridge smoke
+on:
+  push:
+    branches: [wrex/e4-2-bridge-regression]
+    paths:
+      - 'src/slic3r/Utils/WrexLocal*.hpp'
+      - 'tests/slic3rutils/wrex_bridge_smoke/**'
+      - '.github/workflows/wrex-windows-bridge-smoke.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: nlohmann/json
+          ref: v3.11.3
+          path: wrex-json-dependency
+          persist-credentials: false
+      - name: Verify header, prepare synthetic child
+        shell: pwsh
+        run: |
+          $header = 'wrex-json-dependency/single_include/nlohmann/json.hpp'
+          if ((Get-FileHash $header -Algorithm SHA256).Hash.ToLowerInvariant() -ne '9bea4c8066ef4a1c206b2be5a36302f8926f7fdc6087af5d20b417d0cf103ea6') { throw 'Unexpected pinned JSON header' }
+          $fixture = Join-Path $env:RUNNER_TEMP 'Wrex Bridge Fixture'
+          New-Item -ItemType Directory -Path $fixture -Force | Out-Null
+          python -m venv (Join-Path $fixture '.venv')
+          if ($LASTEXITCODE -ne 0) { throw 'venv creation failed' }
+          Copy-Item tests/slic3rutils/wrex_bridge_smoke/synthetic_child.py (Join-Path $fixture 'local_bridge.py')
+          "WREX_FIXTURE=$fixture" >> $env:GITHUB_ENV
+      - name: Compile just the host transport smoke test
+        shell: pwsh
+        run: |
+          cmake -S tests/slic3rutils/wrex_bridge_smoke -B bridge-build "-DNLOHMANN_INCLUDE=$pwd/wrex-json-dependency/single_include" "-DBRIDGE_ROOT=$env:WREX_FIXTURE"
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+          cmake --build bridge-build --config Release
+          if ($LASTEXITCODE -ne 0) { throw 'Smoke test compilation failed' }
+      - name: Test real Windows child process and pipe failures
+        shell: pwsh
+        run: ctest --test-dir bridge-build -C Release --output-on-failure

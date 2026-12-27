@@ -1,0 +1,19 @@
+name: E6 disposable farm prototype
+on:
+  push:
+    branches: [wrex/e6-local-farm-prototype]
+    paths:
+      - 'docs/wrex/reference/personal-farm/**'
+      - '.github/workflows/wrex-e6-farm-prototype.yml'
+permissions:
+  contents: read
+jobs:
+  sqlite-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # same pin as WREX Windows workflow
+        with:
+          persist-credentials: false
+      - name: Run disposable SQLite transaction tests
+        run: python3 -m unittest discover -s docs/wrex/reference/personal-farm -v

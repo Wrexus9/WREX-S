@@ -88,13 +88,17 @@ if ($Phase -eq 'seed') {
     if ($first.hits -lt 2 -or $first.misses -ne 0) {
         throw 'Restored cache did not reuse both compiler objects on the new runner.'
     }
+    # Production restores compiler objects, never the Ninja build directory.
+    # Force both compilation requests so this checks ccache's content invalidation,
+    # independently of Ninja's separate incremental dependency tracking.
     '#define VALUE 11' | Set-Content (Join-Path $project 'value.h') -Encoding ascii
+    Invoke-Checked { cmake --build $build --config Release --target clean }
     Invoke-Checked { cmake --build $build --config Release }
     Assert-Output '11'
     $changed = Get-CacheStats
     Write-Host "Header edit: hits=$($changed.hits), misses=$($changed.misses)"
-    if ($changed.misses -le $first.misses) {
-        throw 'Changed header did not trigger a cache miss.'
+    if (($changed.misses - $first.misses) -ne 1 -or ($changed.hits - $first.hits) -ne 1) {
+        throw 'Changed header did not produce one miss and one unaffected hit.'
     }
 }
 Invoke-Checked { ccache --show-stats }

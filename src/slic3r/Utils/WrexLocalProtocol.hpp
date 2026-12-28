@@ -1,6 +1,6 @@
 #pragma once
 
-// WREX-C stdio: v1 observation, v2 transfer-only, v3 supervised start, v4 active controls, v5 outcome review.
+// WREX-C stdio: v1 observation, v2 transfer, v3 start, v4 active controls, v5 outcome review, v6 recovery-only.
 // No transport, credentials or application state live here.
 #include <algorithm>
 #include <cmath>
@@ -55,6 +55,15 @@ inline Json reply(const std::string& frame, std::uint32_t id, std::uint32_t vers
         return true;
     };
     const auto envelope = Json::parse(frame, callback);
+    if (version == 6 && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
+        integer_is(envelope.at("version"), 6) && integer_is(envelope.at("id"), id) &&
+        envelope.at("ok").is_boolean() && envelope.at("ok") == false) {
+        static const std::set<std::string> errors{"invalid_request", "connection_rejected",
+            "review_or_operation_rejected", "bridge_failure"};
+        if (envelope.at("error").is_string() && errors.count(envelope.at("error").get<std::string>()))
+            throw ControlRejected(envelope.at("error").get<std::string>());
+        throw ControlRejected("bridge_failure");
+    }
     if ((version == 2 || version == 3 || version == 4 || version == 5) && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
         integer_is(envelope.at("version"), version) && integer_is(envelope.at("id"), id) &&
         envelope.at("ok").is_boolean() && envelope.at("ok") == false) {
@@ -171,6 +180,132 @@ inline std::string transfer_filename(const std::string& id, const std::string& p
     return "wrex-0-" + id.substr(0, 8) + "-" + id.substr(8, 4) + "-" +
         id.substr(12, 4) + "-" + id.substr(16, 4) + "-" + id.substr(20) +
         (provider == "moonraker" ? ".gcode" : ".3mf");
+}
+
+// v6 is an independent recovery-only process. Never use its responses
+// as transfer, command, print-completion or material-accounting evidence.
+inline void recovery_hello(const Json& v)
+{
+    require(exact_keys(v, {"protocol", "mode", "recoveryEnabled", "providers", "operations"}) &&
+        integer_is(v.at("protocol"), 6) && v.at("mode") == "operation_recovery" &&
+        v.at("recoveryEnabled").is_boolean() && v.at("recoveryEnabled") == true &&
+        v.at("providers") == Json::array({"moonraker", "flashforge"}) &&
+        v.at("operations") == Json::array({"hello", "open", "list", "prepare", "confirm", "decline", "close", "shutdown"}));
+}
+
+inline void recovery_record(const Json& v, const std::string& provider)
+{
+    require(provider == "moonraker" || provider == "flashforge");
+    require(exact_keys(v, {"operationId", "action", "state", "exactTarget", "filename", "recordedAt"}) &&
+        hex_id(v.at("operationId"), 32) && v.at("exactTarget").is_boolean() &&
+        (v.at("action") == "transfer" || v.at("action") == "start" || v.at("action") == "pause" ||
+         v.at("action") == "resume" || v.at("action") == "cancel") &&
+        (v.at("state") == "pending" || v.at("state") == "uncertain") && v.at("recordedAt").is_null());
+    // Only transfer records derive a meaningful name, and never for a partial match.
+    if (v.at("exactTarget") == true && v.at("action") == "transfer")
+        require(v.at("filename") == transfer_filename(v.at("operationId").get<std::string>(), provider));
+    else
+        require(v.at("filename").is_null());
+}
+
+inline void recovery_records(const Json& v, const std::string& provider)
+{
+    require(v.is_array() && v.size() <= 64);
+    std::set<std::string> seen;
+    for (const auto& record : v) {
+        recovery_record(record, provider);
+        require(seen.insert(record.at("operationId").get<std::string>()).second);
+    }
+}
+
+inline std::string recovery_opened(const Json& v, const std::string& provider)
+{
+    require(exact_keys(v, {"sessionId", "provider", "records"}) &&
+        hex_id(v.at("sessionId"), 32) && v.at("provider") == provider);
+    recovery_records(v.at("records"), provider);
+    return v.at("sessionId").get<std::string>();
+}
+
+inline void recovery_list(const Json& v, const std::string& provider)
+{
+    require(exact_keys(v, {"records"}));
+    recovery_records(v.at("records"), provider);
+}
+
+inline bool recovery_observed_at(const Json& v)
+{
+    if (!v.is_string()) return false;
+    const auto& s = v.get_ref<const std::string&>();
+    // Existing LocalMonitor UTC millisecond ISO representation. This validates
+    // format alone; freshness uses local monotonic deadlines and bridge reads.
+    if (s.size() != 29 || s.substr(23) != "+00:00") return false;
+    for (std::size_t i = 0; i < 23; ++i) {
+        const char expected = i == 4 || i == 7 ? '-' : i == 10 ? 'T' :
+            i == 13 || i == 16 ? ':' : i == 19 ? '.' : '\0';
+        if (expected ? s[i] != expected : s[i] < '0' || s[i] > '9') return false;
+    }
+    const auto part = [&](std::size_t at, std::size_t count) {
+        int n = 0;
+        for (std::size_t i = at; i < at + count; ++i) n = n * 10 + s[i] - '0';
+        return n;
+    };
+    const int year = part(0, 4), month = part(5, 2), day = part(8, 2);
+    if (year == 0 || month < 1 || month > 12) return false;
+    const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    const int days[] = {31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    return day >= 1 && day <= days[month - 1] && part(11, 2) < 24 &&
+        part(14, 2) < 60 && part(17, 2) < 60;
+}
+
+inline bool recovery_filename(const Json& v, const std::string& provider)
+{
+    if (v.is_null()) return true;
+    if (!v.is_string() || !bounded_text(v, 2000)) return false;
+    const auto& s = v.get_ref<const std::string&>();
+    if (s.empty() || s.front() == ' ' || s.back() == ' ' || s.front() == '/' ||
+        s.find('\\') != std::string::npos || s.find(':') != std::string::npos) return false;
+    if (std::count_if(s.begin(), s.end(), [](unsigned char c) { return (c & 0xc0) != 0x80; }) > 500) return false;
+    for (std::size_t begin = 0, end = 0; ; begin = end + 1) {
+        end = s.find('/', begin);
+        auto segment = s.substr(begin, end == std::string::npos ? end : end - begin);
+        if (segment.empty() || segment == "." || segment == "..") return false;
+        if (end == std::string::npos) break;
+    }
+    std::string lower = s;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+        return c >= 'A' && c <= 'Z' ? char(c + ('a' - 'A')) : char(c);
+    });
+    const auto suffix = [&](const std::string& ext) {
+        return lower.size() >= ext.size() && lower.compare(lower.size() - ext.size(), ext.size(), ext) == 0;
+    };
+    return suffix(".gcode") || (provider == "flashforge" && (suffix(".3mf") || suffix(".gx")));
+}
+
+inline void recovery_review(const Json& v, const Json& expected, const std::string& provider)
+{
+    recovery_record(expected, provider);
+    require(expected.at("exactTarget") == true &&
+        exact_keys(v, {"reviewId", "record", "observation", "expiresSeconds"}) &&
+        hex_id(v.at("reviewId"), 32) && v.at("record") == expected &&
+        integer_is(v.at("expiresSeconds"), 60));
+    const auto& observation = v.at("observation");
+    require(exact_keys(observation, {"reachable", "state", "filename", "observedAt"}) &&
+        observation.at("reachable").is_boolean() && observation.at("reachable") == true &&
+        recovery_observed_at(observation.at("observedAt")) &&
+        recovery_filename(observation.at("filename"), provider));
+    const auto& state = observation.at("state");
+    require(state == "standby" || state == "printing" || state == "paused" || state == "complete" ||
+            state == "cancelled" || state == "error");
+}
+
+inline void recovery_confirmed(const Json& v, const Json& reviewed, const std::string& provider)
+{
+    require(exact_keys(v, {"resolved", "records"}) && v.at("resolved").is_boolean() && v.at("resolved") == true);
+    recovery_records(v.at("records"), provider);
+    recovery_record(reviewed, provider);
+    require(reviewed.at("exactTarget") == true);
+    for (const auto& record : v.at("records"))
+        require(record.at("operationId") != reviewed.at("operationId"));
 }
 
 inline std::string transfer_opened(const Json& v, const std::string& provider)

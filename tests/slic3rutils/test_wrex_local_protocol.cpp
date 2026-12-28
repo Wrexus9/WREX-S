@@ -466,3 +466,118 @@ TEST_CASE("WREX outcome evidence binds reviews and accepts only read-only correl
         }
     }
 }
+
+TEST_CASE("WREX recovery-only v6 capability and reply correlation", "[WrexLocalProtocol]")
+{
+    Json h = {{"protocol", 6}, {"mode", "operation_recovery"}, {"recoveryEnabled", true},
+              {"providers", {"moonraker", "flashforge"}},
+              {"operations", {"hello", "open", "list", "prepare", "confirm", "decline", "close", "shutdown"}}};
+    CHECK_NOTHROW(recovery_hello(h));
+    CHECK_THROWS(outcome_pilot_hello(h));
+    CHECK_THROWS(active_pilot_hello(h));
+    CHECK_THROWS(transfer_hello(h));
+    CHECK_THROWS(hello(h));
+    auto frame = Json{{"version", 6}, {"id", 22}, {"ok", true}, {"result", h}}.dump() + '\n';
+    CHECK_NOTHROW(recovery_hello(reply(frame, 22, 6)));
+    CHECK_THROWS(reply(frame, 21, 6));
+    CHECK_THROWS(reply(frame, 22, 5));
+    CHECK_THROWS(reply("{\"version\":5,\"id\":22,\"ok\":true,\"result\":{}}\n", 22, 6));
+    CHECK_THROWS(reply("{\"version\":6,\"id\":22,\"ok\":false,\"error\":\"review_or_operation_rejected\"}\n", 22, 6));
+    h["recoveryEnabled"] = false;
+    CHECK_THROWS(recovery_hello(h));
+    h["recoveryEnabled"] = 1;
+    CHECK_THROWS(recovery_hello(h));
+    h["recoveryEnabled"] = true;
+    h["operations"].push_back("start");
+    CHECK_THROWS(recovery_hello(h));
+}
+
+TEST_CASE("WREX recovery records demand exact scoped evidence", "[WrexLocalProtocol]")
+{
+    const std::string id(32, 'a'), other(32, 'b'), session(32, 'c');
+    for (const auto* provider : {"moonraker", "flashforge"}) {
+        Json record = {{"operationId", id}, {"action", "transfer"}, {"state", "pending"},
+            {"exactTarget", true}, {"filename", transfer_filename(id, provider)}, {"recordedAt", nullptr}};
+        Json partial = {{"operationId", other}, {"action", "cancel"}, {"state", "uncertain"},
+            {"exactTarget", false}, {"filename", nullptr}, {"recordedAt", nullptr}};
+        Json list = Json::array({record, partial});
+        Json opened = {{"sessionId", session}, {"provider", provider}, {"records", list}};
+        CHECK(recovery_opened(opened, provider) == session);
+        CHECK_THROWS(recovery_opened(opened, std::string(provider) == "moonraker" ? "flashforge" : "moonraker"));
+        CHECK_NOTHROW(recovery_list(Json{{"records", list}}, provider));
+        list.push_back(record);
+        CHECK_THROWS(recovery_records(list, provider));
+        list = Json::array();
+        for (int i = 0; i < 65; ++i) list.push_back(record);
+        CHECK_THROWS(recovery_records(list, provider));
+        auto bad = record;
+        bad["filename"] = "wrong.3mf";
+        CHECK_THROWS(recovery_record(bad, provider));
+        bad = record; bad["exactTarget"] = false;
+        CHECK_THROWS(recovery_record(bad, provider));
+        bad["filename"] = nullptr;
+        CHECK_NOTHROW(recovery_record(bad, provider));
+        bad = record; bad["recordedAt"] = "2026-12-01";
+        CHECK_THROWS(recovery_record(bad, provider));
+        bad = record; bad["state"] = "acknowledged";
+        CHECK_THROWS(recovery_record(bad, provider));
+        bad = record; bad["exactTarget"] = 1;
+        CHECK_THROWS(recovery_record(bad, provider));
+        for (const auto* action : {"start", "pause", "resume", "cancel"}) {
+            bad = record; bad["action"] = action;
+            CHECK_THROWS(recovery_record(bad, provider));
+            bad["filename"] = nullptr;
+            CHECK_NOTHROW(recovery_record(bad, provider));
+        }
+    }
+}
+
+TEST_CASE("WREX recovery review binds selected exact record and fresh read-only evidence", "[WrexLocalProtocol]")
+{
+    const std::string id(32, 'a'), other(32, 'b');
+    Json record = {{"operationId", id}, {"action", "start"}, {"state", "uncertain"},
+        {"exactTarget", true}, {"filename", nullptr}, {"recordedAt", nullptr}};
+    Json v = {{"reviewId", std::string(32, 'd')}, {"record", record}, {"expiresSeconds", 60},
+        {"observation", {{"reachable", true}, {"state", "printing"}, {"filename", "live.3mf"},
+            {"observedAt", "2026-12-28T02:01:23.456+00:00"}}}};
+    CHECK_NOTHROW(recovery_review(v, record, "flashforge"));
+    auto bad = v;
+    bad["record"]["operationId"] = other;
+    CHECK_THROWS(recovery_review(bad, record, "flashforge"));
+    bad = v; bad["record"]["state"] = "pending";
+    CHECK_THROWS(recovery_review(bad, record, "flashforge"));
+    bad = v; bad["observation"]["reachable"] = false;
+    CHECK_THROWS(recovery_review(bad, record, "flashforge"));
+    bad = v; bad["observation"]["state"] = "unknown";
+    CHECK_THROWS(recovery_review(bad, record, "flashforge"));
+    bad = v; bad["observation"]["observedAt"] = "yesterday";
+    CHECK_THROWS(recovery_review(bad, record, "flashforge"));
+    bad = v; bad["observation"]["observedAt"] = "2026-02-29T02:01:23.456+00:00";
+    CHECK_THROWS(recovery_review(bad, record, "flashforge"));
+    bad = v; bad["observation"]["filename"] = "../other.3mf";
+    CHECK_THROWS(recovery_review(bad, record, "flashforge"));
+    bad = v; bad["observation"]["filename"] = "C:\\other.3mf";
+    CHECK_THROWS(recovery_review(bad, record, "flashforge"));
+    bad = v; bad["observation"]["filename"] = "other.3mf";
+    CHECK_THROWS(recovery_review(bad, record, "moonraker"));
+    bad = v; bad["observation"]["filename"] = nullptr;
+    CHECK_NOTHROW(recovery_review(bad, record, "flashforge"));
+    bad = v; bad["observation"]["filename"] = "folder/print.GCODE";
+    CHECK_NOTHROW(recovery_review(bad, record, "moonraker"));
+
+    bad = v; bad["expiresSeconds"] = 600;
+    CHECK_THROWS(recovery_review(bad, record, "flashforge"));
+    auto partial = record; partial["exactTarget"] = false;
+    bad = v; bad["record"] = partial;
+    CHECK_THROWS(recovery_review(bad, partial, "flashforge"));
+    auto remains = record; remains["operationId"] = other;
+    Json confirm = {{"resolved", true}, {"records", Json::array({remains})}};
+    CHECK_NOTHROW(recovery_confirmed(confirm, record, "flashforge"));
+    CHECK_THROWS(recovery_confirmed(confirm, partial, "flashforge"));
+    confirm["records"].push_back(record);
+    CHECK_THROWS(recovery_confirmed(confirm, record, "flashforge"));
+    confirm["records"] = Json::array(); confirm["resolved"] = 1;
+    CHECK_THROWS(recovery_confirmed(confirm, record, "flashforge"));
+    confirm["resolved"] = true; confirm["inventoryApplied"] = false;
+    CHECK_THROWS(recovery_confirmed(confirm, record, "flashforge"));
+}

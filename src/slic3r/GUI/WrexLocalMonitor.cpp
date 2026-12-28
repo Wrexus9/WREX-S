@@ -72,18 +72,19 @@ private:
 
 class Child {
 public:
-    explicit Child(const std::filesystem::path& root, const std::atomic<bool>& stop, bool transfer = false, bool start_pilot = false, bool active_pilot = false, bool outcome_pilot = false) :
-        m_stop(stop), m_version(outcome_pilot ? 5 : active_pilot ? 4 : start_pilot ? 3 : transfer ? 2 : 1)
+    explicit Child(const std::filesystem::path& root, const std::atomic<bool>& stop, bool transfer = false, bool start_pilot = false, bool active_pilot = false, bool outcome_pilot = false, bool recovery_pilot = false) :
+        m_stop(stop), m_version(recovery_pilot ? 6 : outcome_pilot ? 5 : active_pilot ? 4 : start_pilot ? 3 : transfer ? 2 : 1)
     {
-        require((!start_pilot || transfer) && (!active_pilot || start_pilot) && (!outcome_pilot || active_pilot));
+        require((!start_pilot || transfer) && (!active_pilot || start_pilot) && (!outcome_pilot || active_pilot) &&
+                (!recovery_pilot || (!transfer && !start_pilot && !active_pilot && !outcome_pilot)));
         const auto exe = root / L".venv" / L"Scripts" / L"python.exe";
-        const auto script = root / (transfer ? L"control_bridge.py" : L"local_bridge.py");
+        const auto script = root / (recovery_pilot ? L"recovery_bridge.py" : transfer ? L"control_bridge.py" : L"local_bridge.py");
         require(root.is_absolute() && root.root_name().wstring().size() == 2 &&
                 root.root_name().wstring()[1] == L':' && std::filesystem::is_regular_file(exe) &&
                 std::filesystem::is_regular_file(script) && !m_stop);
         // No shell, no PATH lookup, no credentials in the command line or
         // environment. -E/-s ignore Python environment and user site packages.
-        std::wstring command = L"\"" + exe.wstring() + L"\" -E -s -B \"" + script.wstring() + L"\" --stdio" + (outcome_pilot ? L" --native-outcome-pilot" : active_pilot ? L" --native-active-pilot" : start_pilot ? L" --native-start-pilot" : transfer ? L" --native-transfer" : L"");
+        std::wstring command = L"\"" + exe.wstring() + L"\" -E -s -B \"" + script.wstring() + L"\" --stdio" + (recovery_pilot ? L" --native-recovery-pilot" : outcome_pilot ? L" --native-outcome-pilot" : active_pilot ? L" --native-active-pilot" : start_pilot ? L" --native-start-pilot" : transfer ? L" --native-transfer" : L"");
         SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
         Handle in_child, out_child;
         require(CreatePipe(in_child.put(), m_input.put(), &security, 65536) != FALSE);
@@ -176,9 +177,10 @@ struct Config {
     bool start_pilot = false;
     bool active_pilot = false;
     bool outcome_pilot = false;
+    bool recovery_pilot = false;
 };
 
-enum class Status { Idle, Connecting, Connected, Offline, Passed, Failed, Stopped, Reviewing, Reviewed, Sending, Transferred, Uncertain, NotSent, Rejected, StartReady, StartReviewing, StartReviewed, Starting, Started, StartUncertain, StartNotSent, StartRejected, ActiveReady, ActiveReviewing, ActiveReviewed, ActiveSending, ActiveTerminal, ActiveLost, ActiveNotSent, ActiveUncertain, ActiveDisconnected, OutcomeObserving, OutcomeInspection, OutcomeManual };
+enum class Status { Idle, Connecting, Connected, Offline, Passed, Failed, Stopped, Reviewing, Reviewed, Sending, Transferred, Uncertain, NotSent, Rejected, StartReady, StartReviewing, StartReviewed, Starting, Started, StartUncertain, StartNotSent, StartRejected, ActiveReady, ActiveReviewing, ActiveReviewed, ActiveSending, ActiveTerminal, ActiveLost, ActiveNotSent, ActiveUncertain, ActiveDisconnected, OutcomeObserving, OutcomeInspection, OutcomeManual, RecoveryListed, RecoveryPreparing, RecoveryReviewed, RecoveryRecording, RecoveryResolved, RecoveryDeclined, RecoveryExpired, RecoveryRejected, RecoveryUncertain };
 struct Reading {
     Status status = Status::Idle;
     Json data;
@@ -238,6 +240,34 @@ public:
             m_reading.data == reviewed)
             m_active_declined = true;
     }
+    bool request_recovery_review(const Json& selected) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_running || m_stop || m_confirm || m_reading.status != Status::RecoveryListed ||
+            selected.at("exactTarget") != true) return false;
+        const auto& records = m_reading.data.at("records");
+        if (std::find(records.begin(), records.end(), selected) == records.end()) return false;
+        m_recovery_requested = selected;
+        m_reading.status = Status::RecoveryPreparing;
+        return true;
+    }
+    bool recovery_fresh() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_reading.status == Status::RecoveryReviewed && !m_recovery_declined &&
+            std::chrono::steady_clock::now() < m_recovery_deadline;
+    }
+    bool decide_recovery(const Json& reviewed, bool inspected) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_running || m_stop || m_confirm || m_recovery_declined ||
+            m_reading.status != Status::RecoveryReviewed || m_reading.data != reviewed ||
+            std::chrono::steady_clock::now() >= m_recovery_deadline) return false;
+        if (inspected) {
+            m_confirm = true;
+            m_reading.status = Status::RecoveryRecording;
+        } else {
+            m_recovery_declined = true;
+        }
+        return true;
+    }
     void stop() {
         m_stop = true;
         if (m_thread.joinable()) m_thread.join();
@@ -245,7 +275,9 @@ public:
             const auto status = reading().status;
             if (status != Status::ActiveUncertain && status != Status::OutcomeInspection && status != Status::OutcomeManual)
                 set(Status::ActiveDisconnected, Json{{"filename", m_start_filename}, {"proof", nullptr}});
-        } else set(Status::Stopped);
+        } else if (reading().status != Status::RecoveryResolved && reading().status != Status::RecoveryUncertain) {
+            set(Status::Stopped);
+        }
     }
     void start(Config config) {
         stop();
@@ -259,13 +291,18 @@ public:
         m_active_request.clear();
         m_active_observed_at = {};
         m_start_filename.clear();
+        m_recovery_requested = nullptr;
+        m_recovery_deadline = {};
+        m_recovery_declined = false;
         m_running = true;
         set(Status::Connecting);
         try {
             m_thread = std::thread([this, config = std::move(config)]() mutable {
                 try {
-                    Child child(config.root, m_stop, config.transfer, config.start_pilot, config.active_pilot, config.outcome_pilot);
-                    if (config.transfer) {
+                    Child child(config.root, m_stop, config.transfer, config.start_pilot, config.active_pilot, config.outcome_pilot, config.recovery_pilot);
+                    if (config.recovery_pilot) {
+                        run_recovery(child, config);
+                    } else if (config.transfer) {
                         run_transfer(child, config);
                     } else {
                     hello(child.request("hello", Json::object()));
@@ -317,7 +354,8 @@ public:
                         data["filename"] = m_start_filename;
                         data["proof"] = nullptr;
                     }
-                    set(m_active_phase ? (m_active_issued ? Status::ActiveUncertain : Status::ActiveLost) :
+                    set(config.recovery_pilot ? (m_confirm ? Status::RecoveryUncertain : Status::RecoveryRejected) :
+                        m_active_phase ? (m_active_issued ? Status::ActiveUncertain : Status::ActiveLost) :
                         m_start_phase ? (m_confirm ? Status::StartUncertain : Status::StartRejected) :
                         (m_confirm ? Status::Uncertain : Status::Rejected), std::move(data));
                 } catch (...) {
@@ -326,7 +364,8 @@ public:
                     // even if the start reply is lost or malformed.
                     const auto data = m_start_phase ?
                         Json{{"filename", m_start_filename}, {"proof", nullptr}} : Json(nullptr);
-                    set(m_active_phase ? (m_active_issued ? Status::ActiveUncertain : Status::ActiveLost) :
+                    set(config.recovery_pilot ? (m_confirm ? Status::RecoveryUncertain : (m_stop ? Status::Stopped : Status::RecoveryRejected)) :
+                        m_active_phase ? (m_active_issued ? Status::ActiveUncertain : Status::ActiveLost) :
                         m_start_phase ? (m_confirm ? Status::StartUncertain : Status::StartRejected) :
                         (m_confirm ? Status::Uncertain : (m_stop ? Status::Stopped : Status::Failed)), data);
                 }
@@ -338,6 +377,94 @@ public:
         }
     }
 private:
+    // Recovery uses an independent process with a read-only inspection and one
+    // exact journal acknowledgement. It never stages a slice or issues motion.
+    void run_recovery(Child& child, Config& config) {
+        const auto greeting = child.request("hello", Json::object());
+        if (greeting.contains("recoveryEnabled") && greeting.at("recoveryEnabled").is_boolean() &&
+            greeting.at("recoveryEnabled") == false)
+            throw ControlRejected("windows_gate_failed");
+        recovery_hello(greeting);
+        auto args = Json{{"provider", config.provider}, {"address", config.address},
+            {"serial", config.serial}, {"checkCode", config.code}, {"operatorHandoffConfirmed", true}};
+        const auto opened = child.request("open", args);
+        args.clear();
+        SecureZeroMemory(config.code.data(), config.code.size());
+        config.code.clear();
+        const auto session = recovery_opened(opened, config.provider);
+        const auto session_args = Json{{"sessionId", session}};
+        // Use a fresh list before allowing selection, independent of open.
+        const auto listed = child.request("list", session_args);
+        recovery_list(listed, config.provider);
+        set(Status::RecoveryListed, listed);
+        const auto close = [&] {
+            // Closing cannot change the already validated resolve result.
+            // No second acknowledgement is ever sent if a close reply is lost.
+            if (!m_stop) try {
+                require(child.request("close", session_args, true) == Json{{"closed", true}});
+                require(child.request("shutdown", Json::object(), true) == Json{{"stopped", true}});
+            } catch (...) {}
+        };
+        Json selected;
+        while (!m_stop) {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                selected = m_recovery_requested;
+            }
+            if (!selected.is_null()) break;
+            std::this_thread::sleep_for(20ms);
+        }
+        if (m_stop) return;
+        // Deadline starts before the network observation, not on UI display.
+        const auto deadline = std::chrono::steady_clock::now() + 60s;
+        const auto reviewed = child.request("prepare",
+            Json{{"sessionId", session}, {"operationId", selected.at("operationId")}}, false, deadline);
+        recovery_review(reviewed, selected, config.provider);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_recovery_deadline = deadline;
+            m_reading = {Status::RecoveryReviewed, reviewed};
+        }
+        while (!m_stop) {
+            bool declined = false, confirmed = false;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                declined = m_recovery_declined;
+                confirmed = m_confirm;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                m_confirm = false;
+                set(Status::RecoveryExpired, listed);
+                close();
+                return;
+            }
+            if (declined) {
+                require(child.request("decline", Json{{"sessionId", session},
+                    {"reviewId", reviewed.at("reviewId")}}, false, deadline) == Json{{"declined", true}});
+                set(Status::RecoveryDeclined, listed);
+                close();
+                return;
+            }
+            if (confirmed) {
+                const auto result = child.request("confirm", Json{{"sessionId", session},
+                    {"operationId", selected.at("operationId")}, {"reviewId", reviewed.at("reviewId")},
+                    {"operatorInspected", true}}, false, deadline);
+                recovery_confirmed(result, selected, config.provider);
+                // All other blocking records remain present. Reject an
+                // inconsistent reply rather than showing a cleared journal.
+                auto remaining = Json::array();
+                for (const auto& record : listed.at("records"))
+                    if (record.at("operationId") != selected.at("operationId")) remaining.push_back(record);
+                require(result.at("records") == remaining);
+                close();
+                set(Status::RecoveryResolved, Json{{"operationId", selected.at("operationId")},
+                    {"records", result.at("records")}});
+                m_confirm = false;
+                return;
+            }
+            std::this_thread::sleep_for(20ms);
+        }
+    }
     void run_transfer(Child& child, Config& config) {
         auto greeting = child.request("hello", Json::object());
         if (greeting.contains("transferEnabled") && greeting.at("transferEnabled") == false)
@@ -692,6 +819,9 @@ private:
     std::mutex m_mutex;
     Reading m_reading;
     Json m_start_options;
+    Json m_recovery_requested;
+    bool m_recovery_declined = false;
+    std::chrono::steady_clock::time_point m_recovery_deadline{};
     std::string m_active_request;
     std::chrono::steady_clock::time_point m_active_observed_at{};
     // Active phase and possible-write marker belong only to the worker
@@ -846,6 +976,68 @@ wxString display_outcome(const Reading& reading)
     return text;
 }
 
+wxString recovery_action_label(const Json& action)
+{
+    if (action == "transfer") return _L("File transfer");
+    if (action == "start") return _L("Physical start");
+    if (action == "pause") return _L("Pause");
+    if (action == "resume") return _L("Resume");
+    if (action == "cancel") return _L("Cancellation");
+    return _L("Unknown action");
+}
+
+wxString display_recovery_record(const Json& record)
+{
+    auto text = wxString::Format(_L("Operation: %s\nOperation ID: %s\nJournal state: %s"),
+        recovery_action_label(record.at("action")), display(record.at("operationId")), display(record.at("state")));
+    text += "\n" + (record.at("exactTarget") == true ? _L("Target: matches the configured printer identity; no independent physical identity proof.") :
+        _L("Target: different or partial identity match; cannot resolve for this printer."));
+    if (!record.at("filename").is_null())
+        text += "\n" + wxString::Format(_L("Expected transfer filename (derived from operation ID): %s"), display(record.at("filename")));
+    else text += "\n" + _L("Journal filename: not available.");
+    text += "\n" + _L("Journal time: not recorded.");
+    return text;
+}
+
+wxString display_recovery_records(const Json& records)
+{
+    if (records.empty()) return _L("No unresolved journal records for this target.");
+    auto text = _L("Unresolved journal records. Inspect the exact record before acknowledging it. No printer operation is authorized.");
+    for (const auto& record : records)
+        text += "\n\n" + display_recovery_record(record);
+    return text;
+}
+
+wxString display_recovery_review(const Json& v)
+{
+    const auto& observation = v.at("observation");
+    auto text = display_recovery_record(v.at("record"));
+    text += "\n\n" + wxString::Format(_L("Fresh read-only printer observation\nReported state: %s\nReported filename: %s\nObserved at (UTC): %s"),
+        display(observation.at("state")), observation.at("filename").is_null() ? _L("Not available") :
+        display(observation.at("filename")), display(observation.at("observedAt")));
+    text += "\n" + _L("The live observation is not proof of the journal operation's outcome.");
+    return text;
+}
+
+wxString recovery_prompt(const Json& v)
+{
+    auto text = display_recovery_review(v) + "\n\n";
+    const auto& action = v.at("record").at("action");
+    if (action == "transfer")
+        text += _L("Physically check the printer's file list and the expected remote filename. A matching name does not prove the bytes or transfer outcome. Do not retry automatically.");
+    else if (action == "start")
+        text += _L("Physically inspect the printer and the actual job and history where available. The print may already have started; do not issue another start based on a missing or uncertain reply.");
+    else if (action == "pause")
+        text += _L("Physically inspect the printer and the actual job and history where available. Pause may already have taken effect; do not repeat it based on an uncertain reply.");
+    else if (action == "resume")
+        text += _L("Physically inspect the printer and the actual job and history where available. Motion and heating may already have resumed; do not issue another resume based on an uncertain reply.");
+    else
+        text += _L("Physically inspect the printer and the actual job and history where available. Cancellation may already have taken effect. Idle alone does not prove cancellation; do not issue another cancellation based on an uncertain reply.");
+    text += "\n\n" + _L("If you cannot identify the actual attempt or verify its physical outcome, choose No and leave the journal record blocked.");
+    text += "\n\n" + _L("I am physically at the selected printer, I inspected this exact unresolved record and the printer's state, and I understand the operation's outcome is not established. Record my inspection of this one journal record only? This does not send a printer command, retry, mark success, adopt a job or change inventory. A fresh normal review is required for any later operation.");
+    return text;
+}
+
 class MonitorDialog : public wxDialog {
 public:
     explicit MonitorDialog(wxWindow* parent) :
@@ -854,7 +1046,7 @@ public:
     {
         auto* outer = new wxBoxSizer(wxVERTICAL);
         auto* description = new wxStaticText(this, wxID_ANY,
-            _L("Select a trusted WREX-C installation. Read-only by default; optional transfer, supervised start, linked active-job controls and completion evidence. No website or automatic inventory changes."));
+            _L("Select a trusted WREX-C installation. Read-only by default; optional transfer, supervised start, linked active-job controls, completion evidence and separate operation recovery. No website or automatic inventory changes."));
         description->Wrap(560);
         outer->Add(description, 0, wxALL | wxEXPAND, 10);
         auto* fields = new wxFlexGridSizer(2, 8, 8);
@@ -887,6 +1079,8 @@ public:
         add(_L("Active controls"), m_active_pilot);
         m_outcome_pilot = new wxCheckBox(this, wxID_ANY, _L("Enable completion evidence (pilot; accepted E4.3b required)"));
         add(_L("Outcome review"), m_outcome_pilot);
+        m_recovery = new wxCheckBox(this, wxID_ANY, _L("Recovery only (Windows validation required)"));
+        add(_L("Journal recovery"), m_recovery);
         m_file = new wxFilePickerCtrl(this, wxID_ANY, wxEmptyString, _L("Select an exported sliced file"),
             _L("Exported slices (*.gcode;*.3mf)|*.gcode;*.3mf"), wxDefaultPosition, wxDefaultSize,
             wxFLP_OPEN | wxFLP_FILE_MUST_EXIST | wxFLP_USE_TEXTCTRL);
@@ -930,6 +1124,15 @@ public:
         active_buttons->Add(m_review_cancel, 0, wxRIGHT, 8);
         active_buttons->Add(m_execute_active);
         outer->Add(active_buttons, 0, wxLEFT | wxRIGHT | wxBOTTOM, 10);
+        auto* recovery_buttons = new wxBoxSizer(wxHORIZONTAL);
+        m_recovery_choice = new wxChoice(this, wxID_ANY);
+        m_recovery_choice->SetMinSize(wxSize(235, -1));
+        m_recovery_review = new wxButton(this, wxID_ANY, _L("Review selected record"));
+        m_recovery_confirm = new wxButton(this, wxID_ANY, _L("Record inspection"));
+        recovery_buttons->Add(m_recovery_choice, 1, wxRIGHT, 8);
+        recovery_buttons->Add(m_recovery_review, 0, wxRIGHT, 8);
+        recovery_buttons->Add(m_recovery_confirm);
+        outer->Add(recovery_buttons, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 10);
         m_status = new wxStaticText(this, wxID_ANY, _L("Disconnected"));
         outer->Add(m_status, 0, wxALL, 10);
         m_output = new wxTextCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(560, 240),
@@ -942,6 +1145,16 @@ public:
         m_test->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { start(true); });
         m_start->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { start(false); });
         m_stop->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { if (m_worker.writing()) return; m_worker.stop(); m_handoff->SetValue(false); update(); });
+        m_recovery->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
+            if (m_recovery->GetValue()) {
+                m_transfer->SetValue(false);
+                m_pilot->SetValue(false);
+                m_active_pilot->SetValue(false);
+                m_outcome_pilot->SetValue(false);
+            }
+            m_handoff->SetValue(false);
+            update();
+        });
         m_transfer->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
             if (!m_transfer->GetValue()) {
                 m_pilot->SetValue(false);
@@ -1034,6 +1247,27 @@ public:
                 m_worker.decline_active_review(reading.data);
             update();
         });
+        m_recovery_choice->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { update(); });
+        m_recovery_review->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            const auto reading = m_worker.reading();
+            const auto index = m_recovery_choice->GetSelection();
+            if (!m_recovery->GetValue() || reading.status != Status::RecoveryListed || !m_worker.running() ||
+                index == wxNOT_FOUND || m_recovery_records != reading.data.at("records") ||
+                static_cast<std::size_t>(index) >= m_recovery_records.size()) return;
+            m_worker.request_recovery_review(m_recovery_records.at(index));
+            update();
+        });
+        m_recovery_confirm->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            const auto reading = m_worker.reading();
+            if (!m_recovery->GetValue() || reading.status != Status::RecoveryReviewed ||
+                !m_worker.running() || m_worker.writing() || !m_worker.recovery_fresh()) return;
+            const auto prompt = wxString::Format(_L("Configured target: %s at %s"),
+                m_provider->GetStringSelection(), m_address->GetValue()) + "\n\n" + recovery_prompt(reading.data);
+            const bool inspected = wxMessageBox(prompt, _L("Record physical inspection"),
+                wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) == wxYES;
+            m_worker.decide_recovery(reading.data, inspected);
+            update();
+        });
         Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& e) {
             if (m_worker.writing() && e.CanVeto()) e.Veto();
             else e.Skip();
@@ -1063,6 +1297,9 @@ private:
     void start(bool test) {
         if (m_worker.running()) return;
         if (m_root->GetPath().empty() || (!test && (!m_handoff->GetValue() || m_address->GetValue().empty() || (m_transfer->GetValue() && m_file->GetPath().empty())))) return;
+        if (!test && m_recovery->GetValue() &&
+            wxMessageBox(_L("Open a separate recovery-only session to review unresolved records for this printer? No slice, transfer, print start or other printer command is permitted. You must inspect the exact physical printer before recording an acknowledgement. This is not proof of success."),
+                _L("Opt in to journal recovery"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) != wxYES) return;
         if (!test && m_transfer->GetValue() && m_pilot->GetValue() &&
             wxMessageBox(_L("I have accepted E4.2 native transfer on this printer and understand this candidate can issue one supervised print start. The Windows companion gate must pass. Continue?"),
                 _L("Opt in to supervised start pilot"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) != wxYES) return;
@@ -1080,7 +1317,8 @@ private:
                    !test && m_transfer->GetValue(), std::filesystem::path(m_file->GetPath().ToStdWstring()),
                    !test && m_transfer->GetValue() && m_pilot->GetValue(),
                    !test && m_transfer->GetValue() && m_pilot->GetValue() && m_active_pilot->GetValue(),
-                   !test && m_transfer->GetValue() && m_pilot->GetValue() && m_active_pilot->GetValue() && m_outcome_pilot->GetValue()};
+                   !test && m_transfer->GetValue() && m_pilot->GetValue() && m_active_pilot->GetValue() && m_outcome_pilot->GetValue(),
+                   !test && m_recovery->GetValue()};
         m_bed->SetSelection(0);
         m_flow->SetSelection(0);
         if (!test) m_code->Clear();
@@ -1092,21 +1330,23 @@ private:
         const bool busy = m_worker.running();
         const bool flash = m_provider->GetSelection() == 1;
         m_root->Enable(!busy);
-        const bool transfer = m_transfer->GetValue();
-        m_transfer->Enable(!busy);
+        const bool recovery = m_recovery->GetValue();
+        m_recovery->Enable(!busy);
+        const bool transfer = !recovery && m_transfer->GetValue();
+        m_transfer->Enable(!busy && !recovery);
         const bool pilot = transfer && m_pilot->GetValue();
         m_pilot->Enable(!busy && transfer);
         const bool active_pilot = pilot && m_active_pilot->GetValue();
         m_active_pilot->Enable(!busy && pilot);
         m_outcome_pilot->Enable(!busy && active_pilot);
         m_file->Enable(!busy && transfer);
-        m_start->SetLabel(transfer ? _L("Review slice and printer") : _L("Connect"));
+        m_start->SetLabel(recovery ? _L("Review pending operations") : transfer ? _L("Review slice and printer") : _L("Connect"));
         m_provider->Enable(!busy);
         m_address->Enable(!busy);
         m_serial->Enable(!busy && flash);
         m_code->Enable(!busy && flash);
         m_handoff->Enable(!busy);
-        m_test->Enable(!busy && !transfer && !m_root->GetPath().empty());
+        m_test->Enable(!busy && !transfer && !recovery && !m_root->GetPath().empty());
         m_start->Enable(!busy && m_handoff->GetValue() && !m_root->GetPath().empty() &&
                         !m_address->GetValue().empty() && (!transfer || !m_file->GetPath().empty()) && (!flash || (!m_serial->GetValue().empty() && !m_code->GetValue().empty())));
         m_stop->Enable(busy && !m_worker.writing());
@@ -1125,9 +1365,26 @@ private:
         m_review_cancel->Enable(active_ready && active_action_allowed(reading.data, "cancel"));
         const bool active_reviewed = fresh && reading.status == Status::ActiveReviewed;
         m_execute_active->Enable(active_reviewed);
+        const auto records = recovery && busy && reading.status == Status::RecoveryListed ?
+            reading.data.at("records") : Json::array();
+        if (m_recovery_records != records) {
+            m_recovery_records = records;
+            m_recovery_choice->Clear();
+            for (const auto& record : records)
+                m_recovery_choice->Append(wxString::Format(_L("%s — %s — %s"),
+                    recovery_action_label(record.at("action")), display(record.at("operationId")),
+                    record.at("exactTarget") == true ? _L("Exact target") : _L("Not exact")));
+            m_recovery_choice->SetSelection(wxNOT_FOUND);
+        }
+        m_recovery_choice->Enable(!records.empty());
+        const auto selected = m_recovery_choice->GetSelection();
+        m_recovery_review->Enable(!records.empty() && selected != wxNOT_FOUND &&
+            static_cast<std::size_t>(selected) < records.size() && records.at(selected).at("exactTarget") == true);
+        m_recovery_confirm->Enable(recovery && busy && !m_worker.writing() &&
+            reading.status == Status::RecoveryReviewed && m_worker.recovery_fresh());
         wxString status;
         switch (reading.status) {
-        case Status::Connecting: status = transfer ? _L("Checking Windows regressions and connecting…") : _L("Connecting…"); break;
+        case Status::Connecting: status = (transfer || recovery) ? _L("Checking Windows regressions and connecting…") : _L("Connecting…"); break;
         case Status::Connected: status = _L("Connected — observation only"); break;
         case Status::Offline: status = _L("Printer unreachable — reconnect manually"); break;
         case Status::Passed: status = _L("Offline bridge handshake and session checks passed — no printer contacted"); break;
@@ -1156,6 +1413,15 @@ private:
         case Status::OutcomeObserving: status = _L("Awaiting read-only terminal evidence — all printer controls disabled"); break;
         case Status::OutcomeInspection: status = _L("Completion evidence ready — physical inspection required; no stock deduction"); break;
         case Status::OutcomeManual: status = _L("Manual review required — no validated completion estimate; no stock deduction"); break;
+        case Status::RecoveryListed: status = _L("Recovery only — select an exact unresolved journal record"); break;
+        case Status::RecoveryPreparing: status = _L("Checking exact record and fresh read-only printer evidence"); break;
+        case Status::RecoveryReviewed: status = _L("Physical inspection required — expires within 60 seconds"); break;
+        case Status::RecoveryRecording: status = _L("Recording inspection of one journal record — do not close"); break;
+        case Status::RecoveryResolved: status = _L("Inspection recorded — no operation outcome established"); break;
+        case Status::RecoveryDeclined: status = _L("Inspection declined — journal remains blocked"); break;
+        case Status::RecoveryExpired: status = _L("Inspection review expired — journal remains blocked"); break;
+        case Status::RecoveryRejected: status = _L("Recovery review rejected — no inspection confirmed"); break;
+        case Status::RecoveryUncertain: status = _L("Journal acknowledgement unconfirmed — inspect journal before trying again"); break;
         case Status::Uncertain: status = _L("Outcome uncertain — inspect printer. No automatic retry."); break;
         case Status::NotSent: status = _L("Review expired or transfer not sent"); break;
         case Status::Rejected: status = _L("Review rejected — no transfer authorized"); break;
@@ -1207,7 +1473,7 @@ private:
         if (reading.status == Status::Uncertain || reading.status == Status::StartUncertain || reading.status == Status::ActiveUncertain ||
             ((reading.status == Status::Rejected || reading.status == Status::StartRejected) &&
              reading.data.contains("error") && reading.data.at("error") == "review_pending"))
-            output += "\n" + _L("Inspect the printer and use the WREX-C pilot's pending-operation review before trying again.");
+            output += "\n" + _L("Inspect the printer. Disconnect and reconnect using Journal recovery with a compatible companion, or use the standalone WREX-C pending-operation review for older companions. Do not retry automatically.");
         if (reading.status == Status::OutcomeObserving || reading.status == Status::OutcomeInspection ||
             reading.status == Status::OutcomeManual)
             output = display_outcome(reading);
@@ -1216,17 +1482,32 @@ private:
              reading.status == Status::ActiveUncertain || reading.status == Status::ActiveDisconnected ||
              reading.status == Status::StartUncertain || reading.status == Status::StartNotSent))
             output += "\n" + _L("No validated completion evidence. Manual inspection required. No inventory applied.");
+        if (reading.status == Status::RecoveryListed || reading.status == Status::RecoveryPreparing ||
+            reading.status == Status::RecoveryDeclined || reading.status == Status::RecoveryExpired)
+            output = display_recovery_records(reading.data.at("records"));
+        else if (reading.status == Status::RecoveryReviewed || reading.status == Status::RecoveryRecording)
+            output = display_recovery_review(reading.data);
+        else if (reading.status == Status::RecoveryResolved) {
+            output = wxString::Format(_L("Inspection recorded for operation ID: %s"), display(reading.data.at("operationId")));
+            output += "\n" + _L("No printer command, retry, job adoption or inventory change. Recovery session ended; start a fresh normal review for later operations.");
+            output += "\n\n" + display_recovery_records(reading.data.at("records"));
+        } else if (reading.status == Status::RecoveryRejected || reading.status == Status::RecoveryUncertain) {
+            output = _L("No printer command or inventory change was authorized. Reopen recovery to inspect the current journal; do not reset it or retry a printer operation automatically.");
+            if (reading.data.contains("error") && reading.data.at("error") == "windows_gate_failed")
+                output += "\n" + _L("Run the WREX-C Windows regression launcher to obtain diagnostics.");
+        }
         if (m_output->GetValue() != output) m_output->ChangeValue(output);
     }
     MonitorWorker m_worker;
     wxTimer m_timer;
     wxDirPickerCtrl* m_root{};
-    wxChoice *m_provider{}, *m_bed{}, *m_flow{};
+    wxChoice *m_provider{}, *m_bed{}, *m_flow{}, *m_recovery_choice{};
+    Json m_recovery_records = Json::array();
     wxTextCtrl *m_address{}, *m_serial{}, *m_code{}, *m_output{};
-    wxCheckBox *m_handoff{}, *m_transfer{}, *m_pilot{}, *m_active_pilot{}, *m_outcome_pilot{};
+    wxCheckBox *m_handoff{}, *m_transfer{}, *m_pilot{}, *m_active_pilot{}, *m_outcome_pilot{}, *m_recovery{};
     wxFilePickerCtrl* m_file{};
     wxButton *m_test{}, *m_start{}, *m_stop{}, *m_send{}, *m_close{}, *m_review_start{}, *m_execute_start{};
-    wxButton *m_review_pause{}, *m_review_resume{}, *m_review_cancel{}, *m_execute_active{};
+    wxButton *m_review_pause{}, *m_review_resume{}, *m_review_cancel{}, *m_execute_active{}, *m_recovery_review{}, *m_recovery_confirm{};
     wxStaticText* m_status{};
 };
 } // namespace

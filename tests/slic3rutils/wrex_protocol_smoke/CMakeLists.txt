@@ -33,3 +33,10 @@ target_compile_features(wrex_outcome_wire_replay PRIVATE cxx_std_17)
 target_include_directories(wrex_outcome_wire_replay PRIVATE "${WREX_ROOT}/src" "${NLOHMANN_INCLUDE}")
 add_test(NAME wrex_outcome_wire_replay COMMAND wrex_outcome_wire_replay
     "${CMAKE_CURRENT_LIST_DIR}/outcome_wire_fixture.json")
+
+# Recovery-only replay validates typed evidence without a printer or journal.
+add_executable(wrex_recovery_wire_replay recovery_wire_replay.cpp)
+target_compile_features(wrex_recovery_wire_replay PRIVATE cxx_std_17)
+target_include_directories(wrex_recovery_wire_replay PRIVATE "${WREX_ROOT}/src" "${NLOHMANN_INCLUDE}")
+add_test(NAME wrex_recovery_wire_replay COMMAND wrex_recovery_wire_replay
+    "${CMAKE_CURRENT_LIST_DIR}/recovery_wire_fixture.json")

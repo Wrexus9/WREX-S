@@ -1,9 +1,0 @@
-{
-    "type": "filament",
-    "name": "School House Spools Matte PETG @System",
-    "inherits": "School House Spools Matte PETG @base",
-    "from": "system",
-    "setting_id": "gVrdOWAeve7Ytkvq",
-    "instantiation": "true",
-    "compatible_printers": []
-}

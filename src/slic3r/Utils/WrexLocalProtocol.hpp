@@ -126,6 +126,60 @@ inline bool bounded_text(const Json& value, std::size_t max)
     });
 }
 
+// E4.4a is deliberately a separate read-only saved-profile protocol.
+inline void profile_hello(const Json& v)
+{
+    require(exact_keys(v, {"protocol", "mode", "operations", "providers"}) &&
+        integer_is(v.at("protocol"), 7) && v.at("mode") == "saved_lan_observation" &&
+        v.at("providers") == Json::array({"moonraker", "flashforge"}) &&
+        v.at("operations") == Json::array({"hello", "list", "save", "forget", "open", "poll", "close", "shutdown"}));
+}
+
+inline Json profile_records(const Json& v, const std::string& action)
+{
+    const char* key = action == "save" ? "savedProfileId" :
+        action == "forget" ? "forgottenProfileId" : nullptr;
+    require((action == "list" && exact_keys(v, {"records"})) ||
+        (key && exact_keys(v, {"records", key})));
+    const auto& rows = v.at("records");
+    require(rows.is_array() && rows.size() <= 256);
+    auto valid_id = [](const Json& id) {
+        if (!id.is_string()) return false;
+        const auto& text = id.get_ref<const std::string&>();
+        return text.size() == 32 && std::all_of(text.begin(), text.end(), [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        });
+    };
+    std::set<std::string> ids;
+    for (const auto& row : rows) {
+        require(exact_keys(row, {"profileId", "provider", "model", "address", "state"}) &&
+            valid_id(row.at("profileId")) && ids.insert(row.at("profileId").get<std::string>()).second);
+        if (row.at("state") == "unavailable") {
+            require(row.at("provider").is_null() && row.at("model").is_null() && row.at("address").is_null());
+        } else {
+            require(row.at("state") == "saved" &&
+                ((row.at("provider") == "moonraker" && row.at("model") == "K1 Max") ||
+                 (row.at("provider") == "flashforge" && row.at("model") == "Creator 5 Pro")) &&
+                row.at("address").is_string() && bounded_text(row.at("address"), 64));
+            const auto& addr = row.at("address").get_ref<const std::string&>();
+            require(addr.size() > 7 && addr.compare(0, 7, "http://") == 0 &&
+                std::all_of(addr.begin() + 7, addr.end(), [](char c) {
+                    return (c >= '0' && c <= '9') || c == '.' || c == ':';
+                }));
+        }
+    }
+    if (key) {
+        require(valid_id(v.at(key)));
+        const bool present = ids.count(v.at(key).get<std::string>()) != 0;
+        require(present == (action == "save"));
+        if (action == "save")
+            require(std::any_of(rows.begin(), rows.end(), [&](const Json& row) {
+                return row.at("profileId") == v.at(key) && row.at("state") == "saved";
+            }));
+    }
+    return rows;
+}
+
 // E4.2 is a separate capability handshake; v1 remains read-only.
 inline bool hex_id(const Json& value, std::size_t length)
 {

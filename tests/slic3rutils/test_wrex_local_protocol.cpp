@@ -581,3 +581,27 @@ TEST_CASE("WREX recovery review binds selected exact record and fresh read-only 
     confirm["resolved"] = true; confirm["inventoryApplied"] = false;
     CHECK_THROWS(recovery_confirmed(confirm, record, "flashforge"));
 }
+
+TEST_CASE("Saved LAN protocol is isolated and never exposes credentials", "[WrexLocalProtocol]")
+{
+    Json h = {{"protocol",7},{"mode","saved_lan_observation"},{"providers",{"moonraker","flashforge"}},
+        {"operations",{"hello","list","save","forget","open","poll","close","shutdown"}}};
+    CHECK_NOTHROW(profile_hello(h));
+    h["operations"].push_back("execute");
+    CHECK_THROWS(profile_hello(h));
+    const std::string id(32,'a');
+    Json row = {{"profileId",id},{"provider","flashforge"},{"model","Creator 5 Pro"},
+        {"address","http://192.168.1.20:8898"},{"state","saved"}};
+    Json rows = Json::array({row});
+    CHECK(profile_records(Json{{"records",rows}},"list") == rows);
+    CHECK(profile_records(Json{{"records",rows},{"savedProfileId",id}},"save") == rows);
+    CHECK_THROWS(profile_records(Json{{"records",rows},{"forgottenProfileId",id}},"forget"));
+    CHECK_THROWS(profile_records(Json{{"records",Json::array({row,row})}},"list"));
+    row["checkCode"] = "synthetic";
+    CHECK_THROWS(profile_records(Json{{"records",Json::array({row})}},"list"));
+    row.erase("checkCode");
+    row["address"] = "https://external.invalid";
+    CHECK_THROWS(profile_records(Json{{"records",Json::array({row})}},"list"));
+    row = Json{{"profileId",id},{"provider",nullptr},{"model",nullptr},{"address",nullptr},{"state","unavailable"}};
+    CHECK(profile_records(Json{{"records",Json::array({row})}},"list").size() == 1);
+}

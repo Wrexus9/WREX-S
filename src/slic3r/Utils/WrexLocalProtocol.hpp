@@ -1,6 +1,6 @@
 #pragma once
 
-// WREX-C stdio: v1–v6 manual pilots, v7 saved observation, v8 saved control, v9 saved recovery, v10 saved local camera.
+// WREX-C stdio: v1–v6 manual pilots, v7 saved observation, v8 saved control, v9 saved recovery, v10 saved local camera, v11 combined saved C5P pilot.
 // No transport, credentials or application state live here.
 #include <algorithm>
 #include <cmath>
@@ -73,7 +73,7 @@ inline Json reply(const std::string& frame, std::uint32_t id, std::uint32_t vers
             throw ControlRejected(envelope.at("error").get<std::string>());
         throw ControlRejected("bridge_failure");
     }
-    if ((version == 2 || version == 3 || version == 4 || version == 5 || version == 8) && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
+    if ((version == 2 || version == 3 || version == 4 || version == 5 || version == 8 || version == 11) && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
         integer_is(envelope.at("version"), version) && integer_is(envelope.at("id"), id) &&
         envelope.at("ok").is_boolean() && envelope.at("ok") == false) {
         static const std::set<std::string> errors{"review_pending", "review_artifact", "review_unreachable",
@@ -81,6 +81,11 @@ inline Json reply(const std::string& frame, std::uint32_t id, std::uint32_t vers
             "review_catalog", "connection_rejected", "review_or_operation_rejected", "transfer_unconfirmed"};
         if (envelope.at("error").is_string()) {
             const auto code = envelope.at("error").get<std::string>();
+            // v11 camera-specific errors cannot occur in older control modes.
+            // The caller may ignore these only in a camera-scoped request.
+            if (version == 11 && (code == "camera_request_rejected" || code == "camera_unavailable" ||
+                                  code == "media_exit_unverified"))
+                throw ControlRejected(code);
             bool slot_error = false;
             for (int slot = 1; slot <= 4; ++slot)
                 for (const auto* suffix : {"absent", "material", "color", "changed"})

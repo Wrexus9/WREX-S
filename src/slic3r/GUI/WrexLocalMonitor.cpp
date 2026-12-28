@@ -4,6 +4,8 @@
 #include "slic3r/Utils/WrexLocalProtocol.hpp"
 #include "slic3r/Utils/WrexMediaProtocol.hpp"
 #include "slic3r/Utils/WrexMediaControl.hpp"
+#include "slic3r/Utils/WrexCombinedCameraProtocol.hpp"
+#include "slic3r/Utils/WrexCombinedCameraSession.hpp"
 #include <wx/button.h>
 #include <wx/checkbox.h>
 #include <wx/choice.h>
@@ -83,23 +85,25 @@ private:
 
 class Child {
 public:
-    explicit Child(const std::filesystem::path& root, const std::atomic<bool>& stop, bool transfer = false, bool start_pilot = false, bool active_pilot = false, bool outcome_pilot = false, bool recovery_pilot = false, bool profile_pilot = false, std::atomic<bool>* exited = nullptr, bool saved_control = false, bool camera_pilot = false) :
-        m_stop(stop), m_version(camera_pilot ? 10 : saved_control ? (recovery_pilot ? 9 : 8) : profile_pilot ? 7 : recovery_pilot ? 6 : outcome_pilot ? 5 : active_pilot ? 4 : start_pilot ? 3 : transfer ? 2 : 1)
+    explicit Child(const std::filesystem::path& root, const std::atomic<bool>& stop, bool transfer = false, bool start_pilot = false, bool active_pilot = false, bool outcome_pilot = false, bool recovery_pilot = false, bool profile_pilot = false, std::atomic<bool>* exited = nullptr, bool saved_control = false, bool camera_pilot = false, bool combined_pilot = false) :
+        m_stop(stop), m_version(combined_pilot ? 11 : camera_pilot ? 10 : saved_control ? (recovery_pilot ? 9 : 8) : profile_pilot ? 7 : recovery_pilot ? 6 : outcome_pilot ? 5 : active_pilot ? 4 : start_pilot ? 3 : transfer ? 2 : 1)
     {
         require((!start_pilot || transfer) && (!active_pilot || start_pilot) && (!outcome_pilot || active_pilot) &&
                 (!recovery_pilot || (!transfer && !start_pilot && !active_pilot && !outcome_pilot)) &&
                 (!profile_pilot || (!transfer && !start_pilot && !active_pilot && !outcome_pilot && !recovery_pilot)) &&
                 (!saved_control || (!profile_pilot && (transfer || recovery_pilot))) &&
-                (!camera_pilot || (!transfer && !start_pilot && !active_pilot && !outcome_pilot && !recovery_pilot && !profile_pilot && !saved_control && exited)));
+                (!camera_pilot || (!transfer && !start_pilot && !active_pilot && !outcome_pilot && !recovery_pilot && !profile_pilot && !saved_control && exited)) &&
+                (!combined_pilot || (transfer && start_pilot && active_pilot && outcome_pilot &&
+                                     saved_control && !camera_pilot && !profile_pilot && !recovery_pilot && exited)));
         m_exited = exited;
         const auto exe = root / L".venv" / L"Scripts" / L"python.exe";
-        const auto script = root / (camera_pilot ? L"native_camera_observation.py" : saved_control ? L"native_saved_control_bridge.py" : profile_pilot ? L"native_profile_bridge.py" : recovery_pilot ? L"recovery_bridge.py" : transfer ? L"control_bridge.py" : L"local_bridge.py");
+        const auto script = root / (combined_pilot ? L"native_camera_control_bridge.py" : camera_pilot ? L"native_camera_observation.py" : saved_control ? L"native_saved_control_bridge.py" : profile_pilot ? L"native_profile_bridge.py" : recovery_pilot ? L"recovery_bridge.py" : transfer ? L"control_bridge.py" : L"local_bridge.py");
         require(root.is_absolute() && root.root_name().wstring().size() == 2 &&
                 root.root_name().wstring()[1] == L':' && std::filesystem::is_regular_file(exe) &&
                 std::filesystem::is_regular_file(script) && !m_stop);
         // No shell, no PATH lookup, no credentials in the command line or
         // environment. -E/-s ignore Python environment and user site packages.
-        std::wstring command = L"\"" + exe.wstring() + L"\" -E -s -B \"" + script.wstring() + L"\" --stdio" + (camera_pilot ? L" --native-saved-camera-observation" : saved_control ? (recovery_pilot ? L" --native-saved-recovery-pilot" : outcome_pilot ? L" --native-saved-outcome-pilot" : active_pilot ? L" --native-saved-active-pilot" : start_pilot ? L" --native-saved-start-pilot" : L" --native-saved-transfer") : profile_pilot ? L" --native-saved-observation" : recovery_pilot ? L" --native-recovery-pilot" : outcome_pilot ? L" --native-outcome-pilot" : active_pilot ? L" --native-active-pilot" : start_pilot ? L" --native-start-pilot" : transfer ? L" --native-transfer" : L"");
+        std::wstring command = L"\"" + exe.wstring() + L"\" -E -s -B \"" + script.wstring() + L"\" --stdio" + (combined_pilot ? L" --native-saved-camera-control-pilot" : camera_pilot ? L" --native-saved-camera-observation" : saved_control ? (recovery_pilot ? L" --native-saved-recovery-pilot" : outcome_pilot ? L" --native-saved-outcome-pilot" : active_pilot ? L" --native-saved-active-pilot" : start_pilot ? L" --native-saved-start-pilot" : L" --native-saved-transfer") : profile_pilot ? L" --native-saved-observation" : recovery_pilot ? L" --native-recovery-pilot" : outcome_pilot ? L" --native-outcome-pilot" : active_pilot ? L" --native-active-pilot" : start_pilot ? L" --native-start-pilot" : transfer ? L" --native-transfer" : L"");
         SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
         Handle in_child, out_child;
         require(CreatePipe(in_child.put(), m_input.put(), &security, 65536) != FALSE);
@@ -112,7 +116,7 @@ public:
         Attributes attrs;
         std::vector<HANDLE> inherits{in_child.get(), out_child.get(), err.get()};
         Handle media_in_child, media_out_child;
-        if (camera_pilot) {
+        if (camera_pilot || combined_pilot) {
             require(CreatePipe(media_in_child.put(), m_media_input.put(), &security, 65536) != FALSE);
             require(CreatePipe(m_media_output.put(), media_out_child.put(), &security, 65536) != FALSE);
             require(SetHandleInformation(m_media_input.get(), HANDLE_FLAG_INHERIT, 0) != FALSE);
@@ -162,7 +166,7 @@ public:
     Json request(const char* op, const Json& args, bool closing = false,
                  std::chrono::steady_clock::time_point deadline_cap = {})
     {
-        const bool camera_closing = m_version == 10 && closing &&
+        const bool camera_closing = (m_version == 10 || m_version == 11) && closing &&
             (std::string(op) == "close" || std::string(op) == "shutdown");
         require(m_id < 2147483647 && (!m_stop || camera_closing) &&
             (deadline_cap == std::chrono::steady_clock::time_point{} || std::chrono::steady_clock::now() < deadline_cap));
@@ -207,7 +211,7 @@ public:
         const WrexMedia::Id& session, const WrexMedia::Id& instance,
         const std::atomic<bool>& stopped, WrexMedia::Clock::time_point deadline)
     {
-        require(m_version == 10 && m_media_input.valid() && m_media_output.valid() && !stopped);
+        require((m_version == 10 || m_version == 11) && m_media_input.valid() && m_media_output.valid() && !stopped);
         DWORD written=0;
         const char pull='F';
         require(WriteFile(m_media_input.get(), &pull, 1, &written, nullptr) && written==1);
@@ -271,6 +275,7 @@ struct Config {
     bool outcome_pilot = false;
     bool recovery_pilot = false;
     Json saved = nullptr;
+    bool combined_pilot = false;
 
     Json open_args() const {
         if (!saved.is_null()) {
@@ -288,6 +293,37 @@ struct Reading {
     Json data;
 };
 
+// One latest frame with independent media timing. GUI copies only revisions;
+// a stalled worker cannot extend the displayed frame's freshness.
+class CameraPresentation {
+public:
+    void publish(WrexMedia::Frame frame) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_frame=std::move(frame);
+        m_observed=WrexMedia::Clock::now();
+        ++m_revision;
+    }
+    std::optional<WrexMedia::Frame> read(std::uint64_t& revision) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_frame.state==WrexMedia::State::Preview &&
+            WrexMedia::Clock::now()-m_observed>WrexMedia::frame_max_age) {
+            m_frame={WrexMedia::State::Stale,{},std::nullopt};
+            ++m_revision;
+        }
+        if (revision==m_revision) return std::nullopt;
+        revision=m_revision;
+        return m_frame;
+    }
+private:
+    std::mutex m_mutex;
+    WrexMedia::Frame m_frame{WrexMedia::State::Disabled,{},std::nullopt};
+    WrexMedia::Clock::time_point m_observed{};
+    std::uint64_t m_revision=0;
+};
+
+using WrexMedia::CameraUiState;
+using CombinedCameraSession=WrexMedia::CombinedCameraSession<Child,CameraPresentation>;
+
 class MonitorWorker {
 public:
     ~MonitorWorker() { stop(); }
@@ -303,6 +339,21 @@ public:
         return m_exit_verified;
     }
     bool writing() const { return m_running && m_confirm; }
+    CameraUiState camera_state() const { return m_camera_state.load(); }
+    bool camera_requested() const { return m_camera_requested.load(); }
+    bool request_camera(bool enable) {
+        if (!m_running || m_stop ||
+            (enable ? m_confirm || camera_state()!=CameraUiState::Disabled || m_camera_requested :
+                      camera_state()!=CameraUiState::Preview || !m_camera_requested)) return false;
+        // Stop intent only invalidates image immediately; the serialized
+        // camera_disable waits until any outstanding control call finishes.
+        m_camera_requested=enable;
+        if (!enable) m_camera_view.publish({WrexMedia::State::Stopping,{},std::nullopt});
+        return true;
+    }
+    std::optional<WrexMedia::Frame> camera_frame(std::uint64_t& revision) {
+        return m_camera_view.read(revision);
+    }
     void confirm() { m_confirm = true; }
     bool start_requested() const { return m_start_requested; }
     void request_start_review(Json options) {
@@ -391,6 +442,9 @@ public:
         stop();
         if (!m_exit_verified) return;
         m_stop = false;
+        m_camera_requested=false;
+        m_camera_state=CameraUiState::Inactive;
+        m_camera_view.publish({WrexMedia::State::Disabled,{},std::nullopt});
         m_confirm = false;
         m_start_requested = false;
         m_start_phase = false;
@@ -411,8 +465,14 @@ public:
                     const bool saved = !config.saved.is_null();
                     const bool saved_observation = saved && !config.transfer && !config.recovery_pilot;
                     Child child(config.root, m_stop, config.transfer, config.start_pilot, config.active_pilot, config.outcome_pilot,
-                                config.recovery_pilot, saved_observation, &m_exit_verified, saved && !saved_observation);
-                    if (config.recovery_pilot) {
+                                config.recovery_pilot, saved_observation, &m_exit_verified,
+                                (saved && !saved_observation) || config.combined_pilot, false, config.combined_pilot);
+                    if (config.combined_pilot && config.check_only) {
+                        combined_hello(child);
+                        child.close_media();
+                        require(child.request("shutdown",Json::object(),true)==Json{{"stopped",true}});
+                        set(Status::Passed,Json{{"combined",true}});
+                    } else if (config.recovery_pilot) {
                         run_recovery(child, config);
                     } else if (config.transfer) {
                         run_transfer(child, config);
@@ -481,6 +541,9 @@ public:
                         m_start_phase ? (m_confirm ? Status::StartUncertain : Status::StartRejected) :
                         (m_confirm ? Status::Uncertain : (m_stop ? Status::Stopped : Status::Failed)), data);
                 }
+                m_camera_state=CameraUiState::Inactive;
+                m_camera_requested=false;
+                m_camera_view.publish({WrexMedia::State::Disabled,{},std::nullopt});
                 m_running = false;
             });
         } catch (...) {
@@ -489,6 +552,13 @@ public:
         }
     }
 private:
+    static void combined_hello(Child& child) {
+        const auto greeting=child.request("hello",Json::object());
+        if (greeting.contains("transferEnabled") && greeting.at("transferEnabled")==false)
+            throw ControlRejected("windows_gate_failed");
+        WrexMedia::validate_combined_hello(greeting);
+    }
+
     // Recovery uses an independent process with a read-only inspection and one
     // exact journal acknowledgement. It never stages a slice or issues motion.
     void run_recovery(Child& child, Config& config) {
@@ -579,14 +649,20 @@ private:
         }
     }
     void run_transfer(Child& child, Config& config) {
-        auto greeting = child.request("hello", Json::object());
-        if (greeting.contains("transferEnabled") && greeting.at("transferEnabled") == false)
-            throw ControlRejected("windows_gate_failed");
-        if (!config.saved.is_null()) saved_control_hello(greeting, config.start_pilot, config.active_pilot, config.outcome_pilot);
-        else if (config.outcome_pilot) outcome_pilot_hello(greeting);
-        else if (config.active_pilot) active_pilot_hello(greeting);
-        else if (config.start_pilot) start_pilot_hello(greeting);
-        else transfer_hello(greeting);
+        if (config.combined_pilot) {
+            require(!config.saved.is_null() && config.provider=="flashforge" && config.transfer &&
+                    config.start_pilot && config.active_pilot && config.outcome_pilot && !config.recovery_pilot);
+            combined_hello(child);
+        } else {
+            auto greeting = child.request("hello", Json::object());
+            if (greeting.contains("transferEnabled") && greeting.at("transferEnabled") == false)
+                throw ControlRejected("windows_gate_failed");
+            if (!config.saved.is_null()) saved_control_hello(greeting, config.start_pilot, config.active_pilot, config.outcome_pilot);
+            else if (config.outcome_pilot) outcome_pilot_hello(greeting);
+            else if (config.active_pilot) active_pilot_hello(greeting);
+            else if (config.start_pilot) start_pilot_hello(greeting);
+            else transfer_hello(greeting);
+        }
         auto args = config.open_args();
         auto open = child.request("open", args);
         args.clear();
@@ -594,6 +670,9 @@ private:
         config.code.clear();
         const auto session = transfer_opened(open, config.provider);
         if (!config.saved.is_null()) saved_live_session(session, config.saved, false);
+        std::unique_ptr<CombinedCameraSession> camera;
+        if (config.combined_pilot)
+            camera=std::make_unique<CombinedCameraSession>(child,session,m_camera_view,m_camera_requested,m_camera_state);
         set(Status::Reviewing);
         // Stream bounded selected-file bytes. No source paths, settings or
         // arbitrary commands cross the child protocol. WREX-C stages it once.
@@ -631,8 +710,10 @@ private:
         transfer_review(review, ticket, config.provider);
         set(Status::Reviewed, review);
         const auto deadline = std::chrono::steady_clock::now() + 175s;
-        while (!m_confirm && !m_stop && std::chrono::steady_clock::now() < deadline)
+        while (!m_confirm && !m_stop && std::chrono::steady_clock::now() < deadline) {
+            if (camera) camera->service(deadline);
             std::this_thread::sleep_for(20ms);
+        }
         if (m_stop) return;
         if (!m_confirm || std::chrono::steady_clock::now() >= deadline) {
             set(Status::NotSent, review);
@@ -651,12 +732,14 @@ private:
                 m_start_filename = result.at("filename").get<std::string>();
                 m_start_phase = true;
                 m_confirm = false;
-                run_start(child, config, session, review, result);
+                run_start(child, config, session, review, result, camera.get());
             } else {
                 set(result.at("outcome") == "acknowledged" ? Status::Transferred :
                     (result.at("outcome") == "not_sent" ? Status::NotSent : Status::Uncertain), result);
             }
         }
+        if (camera) camera.reset(); // join media, close pipe ends before v11 close
+        if (config.combined_pilot && m_stop) return;
         // A lost close acknowledgement must never lead to a retry. The
         // transfer result is already recorded durably by the companion.
         try {
@@ -666,13 +749,15 @@ private:
     }
 
     void run_start(Child& child, const Config& config, const std::string& session,
-                   const Json& transfer_review, const Json& result) {
+                   const Json& transfer_review, const Json& result, CombinedCameraSession* camera) {
         // Both user acknowledgements take place AFTER verified transfer. No
         // automatic dispatch, even when every check passes.
         set(Status::StartReady, Json{{"review", transfer_review}, {"transfer", result}});
         const auto review_deadline = std::chrono::steady_clock::now() + 180s;
-        while (!m_start_requested && !m_stop && std::chrono::steady_clock::now() < review_deadline)
+        while (!m_start_requested && !m_stop && std::chrono::steady_clock::now() < review_deadline) {
+            if (camera) camera->service(review_deadline);
             std::this_thread::sleep_for(20ms);
+        }
         if (m_stop) return;
         if (!m_start_requested || std::chrono::steady_clock::now() >= review_deadline) {
             set(Status::StartNotSent, result);
@@ -706,8 +791,10 @@ private:
             {"physicalReviewed", true}});
         start_review(review, result, transfer_review, operation, options, config.provider);
         set(Status::StartReviewed, review);
-        while (!m_confirm && !m_stop && std::chrono::steady_clock::now() < deadline)
+        while (!m_confirm && !m_stop && std::chrono::steady_clock::now() < deadline) {
+            if (camera) camera->service(deadline);
             std::this_thread::sleep_for(20ms);
+        }
         if (m_stop) return;
         if (!m_confirm || std::chrono::steady_clock::now() >= deadline) {
             set(Status::StartNotSent, result);
@@ -722,13 +809,13 @@ private:
             // current bridge retains its lease and the exact start receipt.
             m_active_phase = true;
             m_confirm = false;
-            run_active(child, session, transfer_review, review);
+            run_active(child, session, transfer_review, review, camera);
             // Never grant control again after a terminal observation. The v5
             // capability only extends the original lease for read-only evidence.
             const auto terminal = reading();
             if (config.outcome_pilot && !m_stop && terminal.status == Status::ActiveTerminal)
                 run_outcome(child, session, transfer_review, review, config.provider,
-                    terminal.data.at("state") == "complete");
+                    terminal.data.at("state") == "complete", camera);
         } else {
             set(started.at("outcome") == "acknowledged" ? Status::Started :
                 (started.at("outcome") == "not_sent" ? Status::StartNotSent : Status::StartUncertain), started);
@@ -744,7 +831,7 @@ private:
     // user reviews or confirms; any lost identity, unsupported observation,
     // stale reading, or terminal state permanently ends that control lease.
     void run_active(Child& child, const std::string& session, const Json& transferred_review,
-                    const Json& started_review) {
+                    const Json& started_review, CombinedCameraSession* camera) {
         std::uint32_t sequence = 0;
         std::string expected = "printing";
         std::set<std::string> operation_ids{
@@ -785,6 +872,7 @@ private:
                     std::lock_guard<std::mutex> lock(m_mutex);
                     if (!m_active_request.empty()) break;
                 }
+                if (camera) camera->service(next);
                 std::this_thread::sleep_for(20ms);
             }
         };
@@ -874,7 +962,8 @@ private:
     // This read-only stage cannot prepare/start/control a job, claim completion
     // or apply inventory. Waiting is bounded and no reconnect/adoption is allowed.
     void run_outcome(Child& child, const std::string& session, const Json& transferred_review,
-                     const Json& started_review, const std::string& provider, bool allow_inspection)
+                     const Json& started_review, const std::string& provider, bool allow_inspection,
+                     CombinedCameraSession* camera)
     {
         m_confirm = false;
         {
@@ -912,8 +1001,10 @@ private:
                 set(Status::OutcomeObserving, std::move(result));
                 const auto next = std::chrono::steady_clock::now() + 2s;
                 while (!m_stop && std::chrono::steady_clock::now() < next &&
-                       std::chrono::steady_clock::now() < deadline)
+                       std::chrono::steady_clock::now() < deadline) {
+                    if (camera) camera->service((std::min)(next,deadline));
                     std::this_thread::sleep_for(20ms);
+                }
             }
             set(Status::OutcomeManual, local_status(m_stop ? "interrupted" : "terminal_unverified"));
         } catch (...) {
@@ -929,6 +1020,9 @@ private:
         std::lock_guard<std::mutex> lock(m_mutex);
         m_reading = {status, std::move(data)};
     }
+    CameraPresentation m_camera_view;
+    std::atomic<bool> m_camera_requested{false};
+    std::atomic<CameraUiState> m_camera_state{CameraUiState::Inactive};
     std::mutex m_mutex;
     Reading m_reading;
     Json m_start_options;
@@ -1151,33 +1245,41 @@ wxString recovery_prompt(const Json& v)
     return text;
 }
 
-// One latest frame with independent media timing. GUI copies only revisions;
-// a stalled worker cannot extend the displayed frame's freshness.
-class CameraPresentation {
-public:
-    void publish(WrexMedia::Frame frame) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_frame=std::move(frame);
-        m_observed=WrexMedia::Clock::now();
-        ++m_revision;
-    }
-    std::optional<WrexMedia::Frame> read(std::uint64_t& revision) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_frame.state==WrexMedia::State::Preview &&
-            WrexMedia::Clock::now()-m_observed>WrexMedia::frame_max_age) {
-            m_frame={WrexMedia::State::Stale,{},std::nullopt};
-            ++m_revision;
+// Shared bounded JPEG rendering for the read-only and combined camera lanes.
+void render_camera_frame(const WrexMedia::Frame& frame, wxStaticBitmap* bitmap,
+                         wxStaticText* status, const wxString& disabled_label)
+{
+    using WrexMedia::State;
+        wxString label;
+        wxImage image(320,180,true);
+        switch (frame.state) {
+        case State::Connecting: label=_L("Camera connecting"); break;
+        case State::Preview: {
+            // Validate SOF before the GUI decoder; use only the JPEG handler.
+            wxMemoryInputStream stream(frame.jpeg.data(),frame.jpeg.size());
+            wxImage decoded;
+            wxLogNull quiet;
+            if (frame.size && decoded.LoadFile(stream,wxBITMAP_TYPE_JPEG) &&
+                decoded.IsOk() && decoded.GetWidth()==frame.size->width &&
+                decoded.GetHeight()==frame.size->height) {
+                const double ratio=(std::min)(320.0/decoded.GetWidth(),180.0/decoded.GetHeight());
+                const int w=(std::max)(1,int(decoded.GetWidth()*ratio));
+                const int h=(std::max)(1,int(decoded.GetHeight()*ratio));
+                image=decoded.Scale(w,h,wxIMAGE_QUALITY_NORMAL);
+                image.Resize(wxSize(320,180),wxPoint((320-w)/2,(180-h)/2),0,0,0);
+                label=_L("Local camera preview");
+            } else label=_L("Camera frame invalid — telemetry independent");
+            break;
         }
-        if (revision==m_revision) return std::nullopt;
-        revision=m_revision;
-        return m_frame;
-    }
-private:
-    std::mutex m_mutex;
-    WrexMedia::Frame m_frame{WrexMedia::State::Disabled,{},std::nullopt};
-    WrexMedia::Clock::time_point m_observed{};
-    std::uint64_t m_revision=0;
-};
+        case State::Stale: label=_L("Camera frame stale"); break;
+        case State::Stopping: label=_L("Camera stopping"); break;
+        case State::Stopped: label=_L("Camera stopped"); break;
+        case State::Disabled: label=disabled_label; break;
+        case State::Unavailable: label=_L("Camera unavailable — telemetry independent"); break;
+        }
+    bitmap->SetBitmap(wxBitmap(image));
+    status->SetLabel(label);
+}
 
 // Lifetime is nested inside Child. Stop and join before touching its media
 // handles or allowing Child to terminate/release its physical owner.
@@ -1571,41 +1673,10 @@ private:
     }
 
     void update_camera() {
-        using WrexMedia::State;
-        // A stop request clears immediately, even if a final in-flight
-        // snapshot happened just before the media worker saw its stop flag.
         auto frame=m_camera_view.read(m_cam_revision);
         if (!frame) return;
-        if (m_camera_stop) frame=WrexMedia::Frame{State::Disabled,{},std::nullopt};
-        wxString label;
-        wxImage image(320,180,true);
-        switch (frame->state) {
-        case State::Connecting: label=_L("Camera connecting"); break;
-        case State::Preview: {
-            // Validate SOF before the GUI decoder; use only the JPEG handler.
-            wxMemoryInputStream stream(frame->jpeg.data(),frame->jpeg.size());
-            wxImage decoded;
-            wxLogNull quiet;
-            if (frame->size && decoded.LoadFile(stream,wxBITMAP_TYPE_JPEG) &&
-                decoded.IsOk() && decoded.GetWidth()==frame->size->width &&
-                decoded.GetHeight()==frame->size->height) {
-                const double ratio=(std::min)(320.0/decoded.GetWidth(),180.0/decoded.GetHeight());
-                const int w=(std::max)(1,int(decoded.GetWidth()*ratio));
-                const int h=(std::max)(1,int(decoded.GetHeight()*ratio));
-                image=decoded.Scale(w,h,wxIMAGE_QUALITY_NORMAL);
-                image.Resize(wxSize(320,180),wxPoint((320-w)/2,(180-h)/2),0,0,0);
-                label=_L("Local camera preview");
-            } else label=_L("Camera frame invalid — telemetry independent");
-            break;
-        }
-        case State::Stale: label=_L("Camera frame stale"); break;
-        case State::Stopping: label=_L("Camera stopping"); break;
-        case State::Stopped: label=_L("Camera stopped"); break;
-        case State::Disabled: label=_L("Preview hidden — reconnect to enable again"); break;
-        case State::Unavailable: label=_L("Camera unavailable — telemetry independent"); break;
-        }
-        m_camera_bitmap->SetBitmap(wxBitmap(image));
-        m_camera_status->SetLabel(label);
+        if (m_camera_stop) frame=WrexMedia::Frame{WrexMedia::State::Disabled,{},std::nullopt};
+        render_camera_frame(*frame,m_camera_bitmap,m_camera_status,_L("Preview hidden — reconnect to enable again"));
     }
     std::filesystem::path m_root;
     wxTimer m_timer;
@@ -1676,6 +1747,8 @@ public:
         add(_L("Active controls"), m_active_pilot);
         m_outcome_pilot = new wxCheckBox(this, wxID_ANY, _L("Enable completion evidence (pilot; accepted E4.3b required)"));
         add(_L("Outcome review"), m_outcome_pilot);
+        m_combined=new wxCheckBox(this,wxID_ANY,_L("Enable combined C5P camera and controls (pilot)"));
+        add(_L("Camera control"),m_combined);
         m_recovery = new wxCheckBox(this, wxID_ANY, _L("Recovery only (Windows validation required)"));
         add(_L("Journal recovery"), m_recovery);
         m_file = new wxFilePickerCtrl(this, wxID_ANY, wxEmptyString, _L("Select an exported sliced file"),
@@ -1730,11 +1803,27 @@ public:
         recovery_buttons->Add(m_recovery_review, 0, wxRIGHT, 8);
         recovery_buttons->Add(m_recovery_confirm);
         outer->Add(recovery_buttons, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 10);
+        auto* camera_actions=new wxBoxSizer(wxHORIZONTAL);
+        m_combined_test=new wxButton(this,wxID_ANY,_L("Test combined bridge offline"));
+        m_camera_enable=new wxButton(this,wxID_ANY,_L("Enable preview"));
+        m_camera_disable=new wxButton(this,wxID_ANY,_L("Stop preview"));
+        camera_actions->Add(m_combined_test,0,wxRIGHT,6);
+        camera_actions->Add(m_camera_enable,0,wxRIGHT,6);
+        camera_actions->Add(m_camera_disable);
+        outer->Add(camera_actions,0,wxLEFT | wxRIGHT | wxBOTTOM,10);
+        m_camera_status=new wxStaticText(this,wxID_ANY,_L("Combined camera preview is optional."));
+        outer->Add(m_camera_status,0,wxEXPAND | wxLEFT | wxRIGHT,10);
+        auto* evidence=new wxBoxSizer(wxHORIZONTAL);
         m_status = new wxStaticText(this, wxID_ANY, _L("Disconnected"));
         outer->Add(m_status, 0, wxALL, 10);
         m_output = new wxTextCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(560, 240),
                                   wxTE_MULTILINE | wxTE_READONLY);
-        outer->Add(m_output, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 10);
+        evidence->Add(m_output, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 10);
+        m_camera_bitmap=new wxStaticBitmap(this,wxID_ANY,wxBitmap(wxImage(320,180,true)));
+        m_camera_bitmap->SetMinSize(wxSize(320,180));
+        evidence->Add(m_camera_bitmap,0,wxALIGN_TOP | wxRIGHT | wxBOTTOM,10);
+        m_camera_bitmap->Hide();
+        outer->Add(evidence,1,wxEXPAND);
         m_close = new wxButton(this, wxID_CANCEL, _L("Close"));
         outer->Add(m_close, 0, wxALIGN_RIGHT | wxALL, 10);
         SetSizerAndFit(outer);
@@ -1770,6 +1859,19 @@ public:
             if (!m_worker.running()) { clear_saved_selection(); update(); }
         });
         m_test->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { start(true); });
+        m_combined_test->Bind(wxEVT_BUTTON,[this](wxCommandEvent&) { start(true,true); });
+        m_combined->Bind(wxEVT_CHECKBOX,[this](wxCommandEvent&) { m_handoff->SetValue(false); update(); });
+        m_camera_enable->Bind(wxEVT_BUTTON,[this](wxCommandEvent&) {
+            if (m_worker.camera_state()!=CameraUiState::Disabled || !m_worker.running() ||
+                m_worker.writing() || m_worker.camera_requested()) return;
+            if (wxMessageBox(_L("Display local preview for this owned C5P session? A camera frame does not establish printer state, motion safety or job outcome."),
+                _L("Enable local preview"),wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION,this)==wxYES)
+                m_worker.request_camera(true);
+            update();
+        });
+        m_camera_disable->Bind(wxEVT_BUTTON,[this](wxCommandEvent&) {
+            m_worker.request_camera(false); update();
+        });
         m_start->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { start(false); });
         m_stop->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { if (m_worker.writing()) return; m_worker.stop(); m_handoff->SetValue(false); update(); });
         m_recovery->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
@@ -1909,6 +2011,30 @@ public:
     }
     ~MonitorDialog() override { m_timer.Stop(); m_worker.stop(); }
 private:
+    void update_combined_camera() {
+        const auto phase=m_worker.camera_state();
+        auto frame=m_worker.camera_frame(m_cam_revision);
+        // The UI must not display an in-flight frame after Stop or close.
+        if (frame) {
+            using WrexMedia::State;
+            if (phase==CameraUiState::Inactive || phase==CameraUiState::Disabled)
+                frame=WrexMedia::Frame{State::Disabled,{},std::nullopt};
+            else if (phase==CameraUiState::Faulted)
+                frame=WrexMedia::Frame{State::Unavailable,{},std::nullopt};
+            else if (!m_worker.camera_requested() || phase==CameraUiState::Stopping)
+                frame=WrexMedia::Frame{State::Stopping,{},std::nullopt};
+            else if (phase==CameraUiState::Enabling)
+                frame=WrexMedia::Frame{State::Connecting,{},std::nullopt};
+        }
+        if (frame)
+            render_camera_frame(*frame,m_camera_bitmap,m_camera_status,_L("Preview disabled — can enable during this session."));
+        if (phase==CameraUiState::Inactive)
+            m_camera_status->SetLabel(_L("Combined camera preview is optional."));
+        else if (phase==CameraUiState::Faulted)
+            m_camera_status->SetLabel(_L("Preview unavailable for this session — printer controls remain independent."));
+        else if (phase==CameraUiState::Disabled && m_worker.camera_requested())
+            m_camera_status->SetLabel(_L("Preview requested — waiting for the command worker."));
+    }
     void review_active(const std::string& action) {
         const auto reading = m_worker.reading();
         if (reading.status != Status::ActiveReady || !m_worker.running() || m_worker.writing() ||
@@ -1926,18 +2052,33 @@ private:
     void clear_saved_selection() {
         if (m_selected_saved.is_null()) return;
         m_selected_saved = nullptr;
+        m_combined->SetValue(false);
         m_selected_root.clear();
         m_address->ChangeValue(wxEmptyString);
         m_serial->ChangeValue(wxEmptyString);
         m_code->ChangeValue(wxEmptyString);
         m_handoff->SetValue(false);
     }
-    void start(bool test) {
+    void start(bool test, bool combined_test=false) {
         if (m_worker.running() || !m_worker.exit_verified() || !m_saved_shutdown_verified || g_exit_uncertain) return;
         if (m_root->GetPath().empty() || (!test && (!m_handoff->GetValue() || m_address->GetValue().empty() || (m_transfer->GetValue() && m_file->GetPath().empty())))) return;
         const bool saved = !test && !m_selected_saved.is_null();
+        const bool combined=combined_test || (!test && m_combined->GetValue());
+        if (combined && !test && !(saved && m_selected_saved.at("provider")=="flashforge" &&
+            m_transfer->GetValue() && m_pilot->GetValue() && m_active_pilot->GetValue() &&
+            m_outcome_pilot->GetValue() && !m_recovery->GetValue())) return;
         const auto root = std::filesystem::path(m_root->GetPath().ToStdWstring());
         if (saved && root != m_selected_root) { clear_saved_selection(); update(); return; }
+        if (combined) {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(root / L"native_camera_control_bridge.py",ec)) {
+                wxMessageBox(_L("Select the matching companion for this combined pilot. No operation will be sent."),
+                    _L("Combined C5P pilot"),wxOK | wxICON_INFORMATION,this);
+                return;
+            }
+            if (!test && wxMessageBox(_L("I have validated the read-only E4.5a camera and supervised controls on this exact C5P. The combined pilot starts preview disabled and requires separate opt-in. Camera evidence never authorizes a command; I remain physically present. Continue?"),
+                _L("Opt in to combined C5P pilot"),wxYES_NO | wxNO_DEFAULT | wxICON_WARNING,this)!=wxYES) return;
+        }
         if (saved && (m_transfer->GetValue() || m_recovery->GetValue())) {
             std::error_code ec;
             if (!std::filesystem::is_regular_file(root / L"native_saved_control_bridge.py", ec)) {
@@ -1966,7 +2107,11 @@ private:
                    !test && m_transfer->GetValue() && m_pilot->GetValue(),
                    !test && m_transfer->GetValue() && m_pilot->GetValue() && m_active_pilot->GetValue(),
                    !test && m_transfer->GetValue() && m_pilot->GetValue() && m_active_pilot->GetValue() && m_outcome_pilot->GetValue(),
-                   !test && m_recovery->GetValue(), saved ? m_selected_saved : Json(nullptr)};
+                   !test && m_recovery->GetValue(), saved ? m_selected_saved : Json(nullptr),combined};
+        if (combined_test) {
+            cfg.provider="flashforge";
+            cfg.transfer=cfg.start_pilot=cfg.active_pilot=cfg.outcome_pilot=true;
+        }
         m_bed->SetSelection(0);
         m_flow->SetSelection(0);
         if (!test) m_code->Clear();
@@ -1995,6 +2140,25 @@ private:
         const bool active_pilot = pilot && m_active_pilot->GetValue();
         m_active_pilot->Enable(!busy && pilot);
         m_outcome_pilot->Enable(!busy && active_pilot);
+        const bool combined_allowed=saved && flash && active_pilot && m_outcome_pilot->GetValue();
+        if (!busy && !combined_allowed) m_combined->SetValue(false);
+        m_combined->Enable(!busy && safe && combined_allowed);
+        m_combined_test->Enable(!busy && safe && !m_root->GetPath().empty());
+        const auto camera_state=m_worker.camera_state();
+        m_camera_enable->Enable(busy && !m_worker.writing() && camera_state==CameraUiState::Disabled && !m_worker.camera_requested());
+        m_camera_disable->Enable(busy && camera_state==CameraUiState::Preview && m_worker.camera_requested());
+        const bool camera_visible=busy && camera_state!=CameraUiState::Inactive;
+        if (m_camera_bitmap->IsShown()!=camera_visible) {
+            m_camera_bitmap->Show(camera_visible);
+            Layout();
+            if (camera_visible) {
+                // Enlarge only horizontally; keep all existing controls in reach.
+                auto size=GetSize(); const auto minimum=GetSizer()->GetMinSize();
+                if (size.GetWidth()<minimum.GetWidth()+24)
+                    SetSize(wxSize(minimum.GetWidth()+24,size.GetHeight()));
+            }
+        }
+        update_combined_camera();
         m_file->Enable(!busy && transfer);
         m_start->SetLabel(recovery ? _L("Review pending operations") : transfer ? _L("Review slice and printer") : _L("Connect"));
         m_provider->Enable(!busy && !saved);
@@ -2043,7 +2207,9 @@ private:
         case Status::Connecting: status = (transfer || recovery) ? _L("Checking Windows regressions and connecting…") : _L("Connecting…"); break;
         case Status::Connected: status = _L("Connected — observation only"); break;
         case Status::Offline: status = _L("Printer unreachable — reconnect manually"); break;
-        case Status::Passed: status = _L("Offline bridge handshake and session checks passed — no printer contacted"); break;
+        case Status::Passed: status = reading.data.is_object() && reading.data.contains("combined") ?
+            _L("Combined bridge offline handshake passed — no printer contacted") :
+            _L("Offline bridge handshake and session checks passed — no printer contacted"); break;
         case Status::Failed: status = _L("Bridge failed or timed out — check the selected installation and reconnect manually"); break;
         case Status::Reviewing: status = _L("Staging exported file and reviewing printer…"); break;
         case Status::Reviewed: status = _L("Review ready — expires within 3 minutes"); break;
@@ -2171,6 +2337,11 @@ private:
     wxButton *m_test{}, *m_start{}, *m_stop{}, *m_send{}, *m_close{}, *m_review_start{}, *m_execute_start{};
     wxButton *m_review_pause{}, *m_review_resume{}, *m_review_cancel{}, *m_execute_active{}, *m_recovery_review{}, *m_recovery_confirm{};
     wxStaticText* m_status{};
+    wxCheckBox* m_combined{};
+    wxButton *m_combined_test{}, *m_camera_enable{}, *m_camera_disable{};
+    wxStaticBitmap* m_camera_bitmap{};
+    wxStaticText* m_camera_status{};
+    std::uint64_t m_cam_revision=0;
 };
 } // namespace
 

@@ -381,6 +381,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/WrexLocalMonitor.cpp
     GUI/WrexLocalMonitor.hpp
     Utils/WrexLocalProtocol.hpp
+    Utils/WrexCombinedCameraProtocol.hpp
+    Utils/WrexCombinedCameraSession.hpp
     Utils/WrexMediaControl.hpp
     Utils/WrexMediaProtocol.hpp
     GUI/MarkdownTip.cpp

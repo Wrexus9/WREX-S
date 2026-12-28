@@ -74,21 +74,22 @@ private:
 
 class Child {
 public:
-    explicit Child(const std::filesystem::path& root, const std::atomic<bool>& stop, bool transfer = false, bool start_pilot = false, bool active_pilot = false, bool outcome_pilot = false, bool recovery_pilot = false, bool profile_pilot = false, std::atomic<bool>* exited = nullptr) :
-        m_stop(stop), m_version(profile_pilot ? 7 : recovery_pilot ? 6 : outcome_pilot ? 5 : active_pilot ? 4 : start_pilot ? 3 : transfer ? 2 : 1)
+    explicit Child(const std::filesystem::path& root, const std::atomic<bool>& stop, bool transfer = false, bool start_pilot = false, bool active_pilot = false, bool outcome_pilot = false, bool recovery_pilot = false, bool profile_pilot = false, std::atomic<bool>* exited = nullptr, bool saved_control = false) :
+        m_stop(stop), m_version(saved_control ? (recovery_pilot ? 9 : 8) : profile_pilot ? 7 : recovery_pilot ? 6 : outcome_pilot ? 5 : active_pilot ? 4 : start_pilot ? 3 : transfer ? 2 : 1)
     {
         require((!start_pilot || transfer) && (!active_pilot || start_pilot) && (!outcome_pilot || active_pilot) &&
                 (!recovery_pilot || (!transfer && !start_pilot && !active_pilot && !outcome_pilot)) &&
-                (!profile_pilot || (!transfer && !start_pilot && !active_pilot && !outcome_pilot && !recovery_pilot)));
+                (!profile_pilot || (!transfer && !start_pilot && !active_pilot && !outcome_pilot && !recovery_pilot)) &&
+                (!saved_control || (!profile_pilot && (transfer || recovery_pilot))));
         m_exited = exited;
         const auto exe = root / L".venv" / L"Scripts" / L"python.exe";
-        const auto script = root / (profile_pilot ? L"native_profile_bridge.py" : recovery_pilot ? L"recovery_bridge.py" : transfer ? L"control_bridge.py" : L"local_bridge.py");
+        const auto script = root / (saved_control ? L"native_saved_control_bridge.py" : profile_pilot ? L"native_profile_bridge.py" : recovery_pilot ? L"recovery_bridge.py" : transfer ? L"control_bridge.py" : L"local_bridge.py");
         require(root.is_absolute() && root.root_name().wstring().size() == 2 &&
                 root.root_name().wstring()[1] == L':' && std::filesystem::is_regular_file(exe) &&
                 std::filesystem::is_regular_file(script) && !m_stop);
         // No shell, no PATH lookup, no credentials in the command line or
         // environment. -E/-s ignore Python environment and user site packages.
-        std::wstring command = L"\"" + exe.wstring() + L"\" -E -s -B \"" + script.wstring() + L"\" --stdio" + (profile_pilot ? L" --native-saved-observation" : recovery_pilot ? L" --native-recovery-pilot" : outcome_pilot ? L" --native-outcome-pilot" : active_pilot ? L" --native-active-pilot" : start_pilot ? L" --native-start-pilot" : transfer ? L" --native-transfer" : L"");
+        std::wstring command = L"\"" + exe.wstring() + L"\" -E -s -B \"" + script.wstring() + L"\" --stdio" + (saved_control ? (recovery_pilot ? L" --native-saved-recovery-pilot" : outcome_pilot ? L" --native-saved-outcome-pilot" : active_pilot ? L" --native-saved-active-pilot" : start_pilot ? L" --native-saved-start-pilot" : L" --native-saved-transfer") : profile_pilot ? L" --native-saved-observation" : recovery_pilot ? L" --native-recovery-pilot" : outcome_pilot ? L" --native-outcome-pilot" : active_pilot ? L" --native-active-pilot" : start_pilot ? L" --native-start-pilot" : transfer ? L" --native-transfer" : L"");
         SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
         Handle in_child, out_child;
         require(CreatePipe(in_child.put(), m_input.put(), &security, 65536) != FALSE);
@@ -213,6 +214,16 @@ struct Config {
     bool active_pilot = false;
     bool outcome_pilot = false;
     bool recovery_pilot = false;
+    Json saved = nullptr;
+
+    Json open_args() const {
+        if (!saved.is_null()) {
+            require(saved.at("provider") == provider && saved.at("address") == address);
+            return saved_open_args(saved);
+        }
+        return Json{{"provider", provider}, {"address", address}, {"serial", serial},
+                    {"checkCode", code}, {"operatorHandoffConfirmed", true}};
+    }
 };
 
 enum class Status { Idle, Connecting, Connected, Offline, Passed, Failed, Stopped, Reviewing, Reviewed, Sending, Transferred, Uncertain, NotSent, Rejected, StartReady, StartReviewing, StartReviewed, Starting, Started, StartUncertain, StartNotSent, StartRejected, ActiveReady, ActiveReviewing, ActiveReviewed, ActiveSending, ActiveTerminal, ActiveLost, ActiveNotSent, ActiveUncertain, ActiveDisconnected, OutcomeObserving, OutcomeInspection, OutcomeManual, RecoveryListed, RecoveryPreparing, RecoveryReviewed, RecoveryRecording, RecoveryResolved, RecoveryDeclined, RecoveryExpired, RecoveryRejected, RecoveryUncertain };
@@ -341,13 +352,17 @@ public:
         try {
             m_thread = std::thread([this, config = std::move(config)]() mutable {
                 try {
-                    Child child(config.root, m_stop, config.transfer, config.start_pilot, config.active_pilot, config.outcome_pilot, config.recovery_pilot, false, &m_exit_verified);
+                    const bool saved = !config.saved.is_null();
+                    const bool saved_observation = saved && !config.transfer && !config.recovery_pilot;
+                    Child child(config.root, m_stop, config.transfer, config.start_pilot, config.active_pilot, config.outcome_pilot,
+                                config.recovery_pilot, saved_observation, &m_exit_verified, saved && !saved_observation);
                     if (config.recovery_pilot) {
                         run_recovery(child, config);
                     } else if (config.transfer) {
                         run_transfer(child, config);
                     } else {
-                    hello(child.request("hello", Json::object()));
+                    if (saved_observation) profile_hello(child.request("hello", Json::object()));
+                    else hello(child.request("hello", Json::object()));
                     if (config.check_only) {
                         // Open and close both providers using synthetic values.
                         // The established bridge performs no LAN I/O until poll.
@@ -363,10 +378,9 @@ public:
                         require(child.request("shutdown", Json::object()) == Json{{"stopped", true}});
                         set(Status::Passed);
                     } else {
-                        auto args = Json{{"provider", config.provider}, {"address", config.address},
-                                         {"serial", config.serial}, {"checkCode", config.code},
-                                         {"operatorHandoffConfirmed", true}};
+                        auto args = config.open_args();
                         const auto session = opened(child.request("open", args), config.provider);
+                        if (!config.saved.is_null()) saved_live_session(session, config.saved, true);
                         args.clear();
                         SecureZeroMemory(config.code.data(), config.code.size());
                         config.code.clear();
@@ -426,14 +440,15 @@ private:
         if (greeting.contains("recoveryEnabled") && greeting.at("recoveryEnabled").is_boolean() &&
             greeting.at("recoveryEnabled") == false)
             throw ControlRejected("windows_gate_failed");
-        recovery_hello(greeting);
-        auto args = Json{{"provider", config.provider}, {"address", config.address},
-            {"serial", config.serial}, {"checkCode", config.code}, {"operatorHandoffConfirmed", true}};
+        if (config.saved.is_null()) recovery_hello(greeting);
+        else saved_recovery_hello(greeting);
+        auto args = config.open_args();
         const auto opened = child.request("open", args);
         args.clear();
         SecureZeroMemory(config.code.data(), config.code.size());
         config.code.clear();
         const auto session = recovery_opened(opened, config.provider);
+        if (!config.saved.is_null()) saved_live_session(session, config.saved, false);
         const auto session_args = Json{{"sessionId", session}};
         // Use a fresh list before allowing selection, independent of open.
         const auto listed = child.request("list", session_args);
@@ -511,18 +526,18 @@ private:
         auto greeting = child.request("hello", Json::object());
         if (greeting.contains("transferEnabled") && greeting.at("transferEnabled") == false)
             throw ControlRejected("windows_gate_failed");
-        if (config.outcome_pilot) outcome_pilot_hello(greeting);
+        if (!config.saved.is_null()) saved_control_hello(greeting, config.start_pilot, config.active_pilot, config.outcome_pilot);
+        else if (config.outcome_pilot) outcome_pilot_hello(greeting);
         else if (config.active_pilot) active_pilot_hello(greeting);
         else if (config.start_pilot) start_pilot_hello(greeting);
         else transfer_hello(greeting);
-        auto args = Json{{"provider", config.provider}, {"address", config.address},
-                         {"serial", config.serial}, {"checkCode", config.code},
-                         {"operatorHandoffConfirmed", true}};
+        auto args = config.open_args();
         auto open = child.request("open", args);
         args.clear();
         SecureZeroMemory(config.code.data(), config.code.size());
         config.code.clear();
         const auto session = transfer_opened(open, config.provider);
+        if (!config.saved.is_null()) saved_live_session(session, config.saved, false);
         set(Status::Reviewing);
         // Stream bounded selected-file bytes. No source paths, settings or
         // arbitrary commands cross the child protocol. WREX-C stages it once.
@@ -1125,8 +1140,10 @@ public:
         outer->Add(m_handoff, 0, wxEXPAND | wxLEFT | wxRIGHT, 10);
         auto* controls = new wxBoxSizer(wxHORIZONTAL);
         m_connect = new wxButton(this, wxID_ANY, _L("Observe selected"));
+        m_use = new wxButton(this, wxID_ANY, _L("Use selected in local monitor"));
         m_disconnect = new wxButton(this, wxID_ANY, _L("Disconnect"));
         controls->Add(m_connect, 0, wxRIGHT, 8);
+        controls->Add(m_use, 0, wxRIGHT, 8);
         controls->Add(m_disconnect);
         outer->Add(controls, 0, wxALL, 10);
         m_status = new wxStaticText(this, wxID_ANY, _L("Refresh to view saved printers."));
@@ -1167,6 +1184,12 @@ public:
             auto args = target_args(row); args["operatorHandoffConfirmed"] = true;
             launch("open", std::move(args));
         });
+        m_use->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            const auto row = selected();
+            if (m_busy || !m_exited || g_exit_uncertain || row.is_null()) return;
+            m_picked = row; // validated catalog row; no connection request here
+            EndModal(wxID_OK);
+        });
         m_disconnect->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { if (!m_mutating) stop(); });
         m_choice->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { m_handoff->SetValue(false); update(); });
         m_provider->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { m_serial->Clear(); m_code->Clear(); update(); });
@@ -1180,6 +1203,7 @@ public:
     }
     ~SavedConnectionsDialog() override { m_timer.Stop(); stop(); }
     bool finish_session() { stop(); return m_exited; }
+    Json picked() const { return m_picked; }
 
 private:
     enum class Phase { Idle, Working, Catalog, Observing, Offline, Failed, Disconnected };
@@ -1288,6 +1312,7 @@ private:
             (!flash || (!m_serial->GetValue().empty() && !m_code->GetValue().empty())));
         m_forget->Enable(ready && chosen);
         m_connect->Enable(ready && chosen && m_handoff->GetValue());
+        m_use->Enable(ready && chosen);
         m_handoff->Enable(ready && chosen);
         m_disconnect->Enable(busy && !m_mutating);
         m_close->Enable(!busy || !m_mutating);
@@ -1313,12 +1338,12 @@ private:
     bool m_mutating = false; // UI thread only
     std::mutex m_mutex;
     Phase m_phase = Phase::Idle;
-    Json m_result, m_rows = Json::array();
+    Json m_result, m_rows = Json::array(), m_picked = nullptr;
     wxChoice *m_choice{}, *m_provider{};
     wxTextCtrl *m_address{}, *m_serial{}, *m_code{}, *m_output{};
     wxCheckBox* m_handoff{};
     wxStaticText* m_status{};
-    wxButton *m_refresh{}, *m_save{}, *m_forget{}, *m_connect{}, *m_disconnect{}, *m_close{};
+    wxButton *m_refresh{}, *m_save{}, *m_forget{}, *m_connect{}, *m_use{}, *m_disconnect{}, *m_close{};
 };
 
 class MonitorDialog : public wxDialog {
@@ -1342,6 +1367,10 @@ public:
         add(_L("WREX-C folder"), m_root);
         m_saved = new wxButton(this, wxID_ANY, _L("Manage saved LAN connections"));
         add(_L("Saved printers"), m_saved);
+        m_source = new wxStaticText(this, wxID_ANY, _L("Manual LAN entry"));
+        add(_L("Connection source"), m_source);
+        m_manual = new wxButton(this, wxID_ANY, _L("Use manual LAN entry"));
+        add(wxEmptyString, m_manual);
         m_provider = new wxChoice(this, wxID_ANY);
         m_provider->Append("Creality K1 Max");
         m_provider->Append("Flashforge Creator 5 Pro");
@@ -1437,10 +1466,25 @@ public:
                 return;
             }
             m_handoff->SetValue(false);
+            // Catalog changes (including Forget) invalidate any prior UI
+            // selection. Re-select explicitly after closing the manager.
+            clear_saved_selection();
             SavedConnectionsDialog dialog(this, root);
-            dialog.ShowModal();
+            const auto result = dialog.ShowModal();
             m_saved_shutdown_verified = dialog.finish_session();
+            if (result == wxID_OK && m_saved_shutdown_verified && !g_exit_uncertain && !dialog.picked().is_null()) {
+                m_selected_saved = dialog.picked();
+                m_selected_root = root;
+                m_provider->SetSelection(m_selected_saved.at("provider") == "flashforge" ? 1 : 0);
+                m_address->ChangeValue(display(m_selected_saved.at("address")));
+                m_serial->ChangeValue(wxEmptyString);
+                m_code->ChangeValue(wxEmptyString);
+                m_handoff->SetValue(false);
+            }
             update();
+        });
+        m_manual->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            if (!m_worker.running()) { clear_saved_selection(); update(); }
         });
         m_test->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { start(true); });
         m_start->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { start(false); });
@@ -1574,6 +1618,8 @@ public:
         });
         Bind(wxEVT_BUTTON, [this](wxCommandEvent& e) { if (!m_worker.writing()) e.Skip(); }, wxID_CANCEL);
         m_provider->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { m_handoff->SetValue(false); update(); });
+        for (auto* input : {m_address, m_serial, m_code})
+            input->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { m_handoff->SetValue(false); update(); });
         Bind(wxEVT_TIMER, [this](wxTimerEvent&) { update(); });
         m_timer.Start(200);
         update();
@@ -1594,9 +1640,28 @@ private:
         }
     }
 
+    void clear_saved_selection() {
+        if (m_selected_saved.is_null()) return;
+        m_selected_saved = nullptr;
+        m_selected_root.clear();
+        m_address->ChangeValue(wxEmptyString);
+        m_serial->ChangeValue(wxEmptyString);
+        m_code->ChangeValue(wxEmptyString);
+        m_handoff->SetValue(false);
+    }
     void start(bool test) {
         if (m_worker.running() || !m_worker.exit_verified() || !m_saved_shutdown_verified || g_exit_uncertain) return;
         if (m_root->GetPath().empty() || (!test && (!m_handoff->GetValue() || m_address->GetValue().empty() || (m_transfer->GetValue() && m_file->GetPath().empty())))) return;
+        const bool saved = !test && !m_selected_saved.is_null();
+        const auto root = std::filesystem::path(m_root->GetPath().ToStdWstring());
+        if (saved && root != m_selected_root) { clear_saved_selection(); update(); return; }
+        if (saved && (m_transfer->GetValue() || m_recovery->GetValue())) {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(root / L"native_saved_control_bridge.py", ec)) {
+                wxMessageBox(_L("This companion does not support saved control or recovery. Select the matching companion. No operation will be sent."), _L("Saved LAN connection"), wxOK | wxICON_INFORMATION, this);
+                return;
+            }
+        }
         if (!test && m_recovery->GetValue() &&
             wxMessageBox(_L("Open a separate recovery-only session to review unresolved records for this printer? No slice, transfer, print start or other printer command is permitted. You must inspect the exact physical printer before recording an acknowledgement. This is not proof of success."),
                 _L("Opt in to journal recovery"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) != wxYES) return;
@@ -1612,13 +1677,13 @@ private:
         const bool flash = m_provider->GetSelection() == 1;
         Config cfg{std::filesystem::path(m_root->GetPath().ToStdWstring()), flash ? "flashforge" : "moonraker",
                    test ? "" : m_address->GetValue().ToStdString(wxConvUTF8),
-                   !test && flash ? m_serial->GetValue().ToStdString(wxConvUTF8) : "",
-                   !test && flash ? m_code->GetValue().ToStdString(wxConvUTF8) : "", test,
+                   !test && !saved && flash ? m_serial->GetValue().ToStdString(wxConvUTF8) : "",
+                   !test && !saved && flash ? m_code->GetValue().ToStdString(wxConvUTF8) : "", test,
                    !test && m_transfer->GetValue(), std::filesystem::path(m_file->GetPath().ToStdWstring()),
                    !test && m_transfer->GetValue() && m_pilot->GetValue(),
                    !test && m_transfer->GetValue() && m_pilot->GetValue() && m_active_pilot->GetValue(),
                    !test && m_transfer->GetValue() && m_pilot->GetValue() && m_active_pilot->GetValue() && m_outcome_pilot->GetValue(),
-                   !test && m_recovery->GetValue()};
+                   !test && m_recovery->GetValue(), saved ? m_selected_saved : Json(nullptr)};
         m_bed->SetSelection(0);
         m_flow->SetSelection(0);
         if (!test) m_code->Clear();
@@ -1629,6 +1694,12 @@ private:
     void update() {
         const bool busy = m_worker.running();
         const bool safe = m_worker.exit_verified() && m_saved_shutdown_verified && !g_exit_uncertain;
+        if (!busy && !m_selected_saved.is_null() &&
+            std::filesystem::path(m_root->GetPath().ToStdWstring()) != m_selected_root)
+            clear_saved_selection();
+        const bool saved = !m_selected_saved.is_null();
+        m_source->SetLabel(saved ? _L("Saved LAN connection (credentials loaded in child)") : _L("Manual LAN entry"));
+        m_manual->Enable(!busy && safe && saved);
         m_saved->Enable(!busy && safe && !m_root->GetPath().empty());
         const bool flash = m_provider->GetSelection() == 1;
         m_root->Enable(!busy);
@@ -1643,14 +1714,14 @@ private:
         m_outcome_pilot->Enable(!busy && active_pilot);
         m_file->Enable(!busy && transfer);
         m_start->SetLabel(recovery ? _L("Review pending operations") : transfer ? _L("Review slice and printer") : _L("Connect"));
-        m_provider->Enable(!busy);
-        m_address->Enable(!busy);
-        m_serial->Enable(!busy && flash);
-        m_code->Enable(!busy && flash);
+        m_provider->Enable(!busy && !saved);
+        m_address->Enable(!busy && !saved);
+        m_serial->Enable(!busy && !saved && flash);
+        m_code->Enable(!busy && !saved && flash);
         m_handoff->Enable(!busy);
         m_test->Enable(!busy && safe && !transfer && !recovery && !m_root->GetPath().empty());
         m_start->Enable(!busy && safe && m_handoff->GetValue() && !m_root->GetPath().empty() &&
-                        !m_address->GetValue().empty() && (!transfer || !m_file->GetPath().empty()) && (!flash || (!m_serial->GetValue().empty() && !m_code->GetValue().empty())));
+                        !m_address->GetValue().empty() && (!transfer || !m_file->GetPath().empty()) && (saved || !flash || (!m_serial->GetValue().empty() && !m_code->GetValue().empty())));
         m_stop->Enable(busy && !m_worker.writing());
         m_close->Enable(!m_worker.writing());
         const auto reading = m_worker.reading();
@@ -1803,7 +1874,10 @@ private:
     }
     MonitorWorker m_worker;
     bool m_saved_shutdown_verified = true;
-    wxButton* m_saved{};
+    wxButton *m_saved{}, *m_manual{};
+    wxStaticText* m_source{};
+    Json m_selected_saved = nullptr;
+    std::filesystem::path m_selected_root;
     wxTimer m_timer;
     wxDirPickerCtrl* m_root{};
     wxChoice *m_provider{}, *m_bed{}, *m_flow{}, *m_recovery_choice{};

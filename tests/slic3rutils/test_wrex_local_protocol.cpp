@@ -605,3 +605,52 @@ TEST_CASE("Saved LAN protocol is isolated and never exposes credentials", "[Wrex
     row = Json{{"profileId",id},{"provider",nullptr},{"model",nullptr},{"address",nullptr},{"state","unavailable"}};
     CHECK(profile_records(Json{{"records",Json::array({row})}},"list").size() == 1);
 }
+
+TEST_CASE("Saved control and recovery negotiate distinct exact capabilities", "[WrexLocalProtocol]")
+{
+    const std::string id(32,'a'), session(32,'b');
+    Json row = {{"profileId",id},{"provider","flashforge"},{"model","Creator 5 Pro"},
+        {"address","http://192.168.1.20:8898"},{"state","saved"}};
+    CHECK(saved_open_args(row) == Json({{"profileId",id},{"provider","flashforge"},
+        {"address","http://192.168.1.20:8898"},{"operatorHandoffConfirmed",true}}));
+    CHECK_NOTHROW(saved_live_session(id,row,true));
+    CHECK_NOTHROW(saved_live_session(session,row,false));
+    CHECK_THROWS(saved_live_session(id,row,false));
+    CHECK_THROWS(saved_live_session(session,row,true));
+    CHECK_THROWS(saved_live_session("bad",row,false));
+    auto bad = row; bad["checkCode"] = "synthetic";
+    CHECK_THROWS(saved_open_args(bad));
+    bad = {{"profileId",id},{"provider",nullptr},{"model",nullptr},{"address",nullptr},{"state","unavailable"}};
+    CHECK_THROWS(saved_open_args(bad));
+    const std::vector<std::string> modes{"transfer_only","transfer_start_pilot","active_control_pilot","outcome_review_pilot"};
+    for (int i=0;i<4;++i) {
+        Json actions = Json::array({"transfer"});
+        if (i>=1) actions.push_back("start");
+        if (i>=2) for (const auto* action : {"pause","resume","cancel"}) actions.push_back(action);
+        Json h = {{"protocol",8},{"mode","saved_"+modes[i]},{"transferEnabled",true},
+            {"providers",{"moonraker","flashforge"}},{"actions",actions}};
+        CHECK_NOTHROW(saved_control_hello(h,i>=1,i>=2,i>=3));
+        bad=h; bad["protocol"]=i+2;
+        CHECK_THROWS(saved_control_hello(bad,i>=1,i>=2,i>=3));
+        bad=h; bad["mode"]=modes[i];
+        CHECK_THROWS(saved_control_hello(bad,i>=1,i>=2,i>=3));
+        bad=h; bad["transferEnabled"]=false;
+        CHECK_THROWS(saved_control_hello(bad,i>=1,i>=2,i>=3));
+        bad=h; bad["actions"].push_back("emergency_stop");
+        CHECK_THROWS(saved_control_hello(bad,i>=1,i>=2,i>=3));
+        CHECK_THROWS(saved_control_hello(h,false,true,false));
+        CHECK_THROWS(saved_control_hello(h,false,false,true));
+    }
+    Json recovery = {{"protocol",9},{"mode","saved_operation_recovery"},{"recoveryEnabled",true},
+        {"providers",{"moonraker","flashforge"}},
+        {"operations",{"hello","open","list","prepare","confirm","decline","close","shutdown"}}};
+    CHECK_NOTHROW(saved_recovery_hello(recovery));
+    bad=recovery; bad["protocol"]=6;
+    CHECK_THROWS(saved_recovery_hello(bad));
+    bad=recovery; bad["mode"]="operation_recovery";
+    CHECK_THROWS(saved_recovery_hello(bad));
+    bad=recovery; bad["operations"].push_back("transfer");
+    CHECK_THROWS(saved_recovery_hello(bad));
+    bad=recovery; bad["recoveryEnabled"]=false;
+    CHECK_THROWS(saved_recovery_hello(bad));
+}

@@ -1,6 +1,6 @@
 #pragma once
 
-// WREX-C stdio: v1 observation, v2 transfer, v3 start, v4 active controls, v5 outcome review, v6 recovery-only.
+// WREX-C stdio: v1–v6 manual pilots, v7 saved observation, v8 saved control, v9 saved recovery.
 // No transport, credentials or application state live here.
 #include <algorithm>
 #include <cmath>
@@ -55,8 +55,8 @@ inline Json reply(const std::string& frame, std::uint32_t id, std::uint32_t vers
         return true;
     };
     const auto envelope = Json::parse(frame, callback);
-    if (version == 6 && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
-        integer_is(envelope.at("version"), 6) && integer_is(envelope.at("id"), id) &&
+    if ((version == 6 || version == 9) && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
+        integer_is(envelope.at("version"), version) && integer_is(envelope.at("id"), id) &&
         envelope.at("ok").is_boolean() && envelope.at("ok") == false) {
         static const std::set<std::string> errors{"invalid_request", "connection_rejected",
             "review_or_operation_rejected", "bridge_failure"};
@@ -64,7 +64,7 @@ inline Json reply(const std::string& frame, std::uint32_t id, std::uint32_t vers
             throw ControlRejected(envelope.at("error").get<std::string>());
         throw ControlRejected("bridge_failure");
     }
-    if ((version == 2 || version == 3 || version == 4 || version == 5) && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
+    if ((version == 2 || version == 3 || version == 4 || version == 5 || version == 8) && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
         integer_is(envelope.at("version"), version) && integer_is(envelope.at("id"), id) &&
         envelope.at("ok").is_boolean() && envelope.at("ok") == false) {
         static const std::set<std::string> errors{"review_pending", "review_artifact", "review_unreachable",
@@ -180,6 +180,16 @@ inline Json profile_records(const Json& v, const std::string& action)
     return rows;
 }
 
+// Saved selection carries only the reviewed display target, never credentials.
+// Revalidate the complete catalog row before creating a new open envelope.
+inline Json saved_open_args(const Json& row)
+{
+    profile_records(Json{{"records", Json::array({row})}}, "list");
+    require(row.at("state") == "saved");
+    return Json{{"profileId", row.at("profileId")}, {"provider", row.at("provider")},
+                {"address", row.at("address")}, {"operatorHandoffConfirmed", true}};
+}
+
 // E4.2 is a separate capability handshake; v1 remains read-only.
 inline bool hex_id(const Json& value, std::size_t length)
 {
@@ -228,6 +238,31 @@ inline void outcome_pilot_hello(const Json& v)
         v.at("actions") == Json::array({"transfer", "start", "pause", "resume", "cancel"}));
 }
 
+// v8 negotiates the exact saved control mode; normalize only after checking
+// its distinct wire/mode identity, then reuse the existing action validator.
+inline void saved_control_hello(Json v, bool start, bool active, bool outcome)
+{
+    require((!active || start) && (!outcome || active) &&
+        exact_keys(v, {"protocol", "mode", "transferEnabled", "providers", "actions"}) &&
+        integer_is(v.at("protocol"), 8));
+    const std::string mode = outcome ? "outcome_review_pilot" : active ? "active_control_pilot" :
+        start ? "transfer_start_pilot" : "transfer_only";
+    require(v.at("mode") == "saved_" + mode);
+    v["mode"] = mode;
+    v["protocol"] = outcome ? 5 : active ? 4 : start ? 3 : 2;
+    if (outcome) outcome_pilot_hello(v);
+    else if (active) active_pilot_hello(v);
+    else if (start) start_pilot_hello(v);
+    else transfer_hello(v);
+}
+
+inline void saved_live_session(const std::string& session, const Json& row, bool observation)
+{
+    const auto args = saved_open_args(row);
+    require(hex_id(session, 32) &&
+        (observation ? args.at("profileId") == session : args.at("profileId") != session));
+}
+
 inline std::string transfer_filename(const std::string& id, const std::string& provider)
 {
     require(hex_id(id, 32));
@@ -245,6 +280,15 @@ inline void recovery_hello(const Json& v)
         v.at("recoveryEnabled").is_boolean() && v.at("recoveryEnabled") == true &&
         v.at("providers") == Json::array({"moonraker", "flashforge"}) &&
         v.at("operations") == Json::array({"hello", "open", "list", "prepare", "confirm", "decline", "close", "shutdown"}));
+}
+
+inline void saved_recovery_hello(Json v)
+{
+    require(exact_keys(v, {"protocol", "mode", "recoveryEnabled", "providers", "operations"}) &&
+        integer_is(v.at("protocol"), 9) && v.at("mode") == "saved_operation_recovery");
+    v["protocol"] = 6;
+    v["mode"] = "operation_recovery";
+    recovery_hello(v);
 }
 
 inline void recovery_record(const Json& v, const std::string& provider)

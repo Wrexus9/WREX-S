@@ -10,7 +10,7 @@ name: WREX-S pinned artifact security review (no execution)
 on:
   push:
     branches:
-      - wrex/security-e43b-artifact-audit
+      - wrex/security-e43c-artifact-audit
 permissions:
   actions: read
   contents: read
@@ -22,12 +22,12 @@ jobs:
       EXPECTED_REPOSITORY: Wrexus9/WREX-S
       EXPECTED_REPOSITORY_ID: "1512578414"
       EXPECTED_WORKFLOW_ID: "469212416" # WREX-S Windows x64 build
-      EXPECTED_RUN: "52178695404"
-      EXPECTED_ARTIFACT: "18004351569"
-      EXPECTED_NAME: WREX-S-Windows-x64-15f5b37b0bee9e081757e299e27bbb9e8c0abc56
-      EXPECTED_SOURCE: 15f5b37b0bee9e081757e299e27bbb9e8c0abc56
-      EXPECTED_SHA256: 00ab2c2ffb309656fbbee3b8caea467ea9d231e1d84bede12ededbdf159457e5
-      EXPECTED_SIZE: "205114671"
+      EXPECTED_RUN: "52202692795"
+      EXPECTED_ARTIFACT: "18014061028"
+      EXPECTED_NAME: WREX-S-Windows-x64-8a0bd14cdabcb518751b0609bfc9062ce73b16fc
+      EXPECTED_SOURCE: 8a0bd14cdabcb518751b0609bfc9062ce73b16fc
+      EXPECTED_SHA256: 141e120ab793dbcffa8f7fa841351429bd1e6ea759749db7e1bbb670ca2cdbb1
+      EXPECTED_SIZE: "205147726"
     steps:
       - name: Check out trusted audit tooling only
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

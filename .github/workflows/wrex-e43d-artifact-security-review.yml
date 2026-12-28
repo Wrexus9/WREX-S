@@ -1,0 +1,122 @@
+# INERT TEMPLATE. Keep outside .github/workflows until deliberately staged.
+# To run: copy this file and artifact_scan.py to a separately reviewed audit
+# branch in WREX-S; use a new unique exact branch name and replace every pin
+# below with independently reviewed values from a completed build. Never take
+# the expected digest/size from the untrusted download. Do not enable in a PR,
+# release or compile workflow, or on the active native development branch.
+# The scanner runs on an isolated Ubuntu runner; no installer or package code
+# is executed. Only text scan evidence is retained, never the downloaded files.
+name: WREX-S pinned artifact security review (no execution)
+on:
+  push:
+    branches:
+      - wrex/security-artifact-review-e43d-run11
+permissions:
+  actions: read
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      EXPECTED_REPOSITORY: Wrexus9/WREX-S
+      EXPECTED_REPOSITORY_ID: "1512578414"
+      EXPECTED_WORKFLOW_ID: "469212416" # WREX-S Windows x64 build
+      EXPECTED_RUN: "52212040148"
+      EXPECTED_ARTIFACT: "18016383726"
+      EXPECTED_NAME: WREX-S-Windows-x64-10e97811dd3b65ce6dad32264812acfba7053c3e
+      EXPECTED_SOURCE: 10e97811dd3b65ce6dad32264812acfba7053c3e
+      EXPECTED_SHA256: fd6d901cc775251073fd5f9a27797a77df57812c5e4bdccc7657ce31bbdf333a
+      EXPECTED_SIZE: "205180102"
+    steps:
+      - name: Check out trusted audit tooling only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify exact artifact identity and download immutable ZIP
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$EXPECTED_REPOSITORY" = "$GITHUB_REPOSITORY"
+          test "$EXPECTED_REPOSITORY_ID" = "$GITHUB_REPOSITORY_ID"
+          [[ "$EXPECTED_WORKFLOW_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$EXPECTED_RUN" =~ ^[1-9][0-9]*$ ]]
+          [[ "$EXPECTED_ARTIFACT" =~ ^[1-9][0-9]*$ ]]
+          [[ "$EXPECTED_SOURCE" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$EXPECTED_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$EXPECTED_SIZE" =~ ^[1-9][0-9]*$ ]]
+          test "$EXPECTED_NAME" = "WREX-S-Windows-x64-$EXPECTED_SOURCE"
+          work="$RUNNER_TEMP/wrex-artifact-review"
+          mkdir -m 700 "$work"
+          endpoint="https://api.github.com/repos/$EXPECTED_REPOSITORY/actions/artifacts/$EXPECTED_ARTIFACT"
+          run_endpoint="https://api.github.com/repos/$EXPECTED_REPOSITORY/actions/runs/$EXPECTED_RUN"
+          curl --fail --silent --show-error --retry 2 --proto '=https' --max-filesize 1048576 --max-time 60 \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            "$run_endpoint" -o "$work/build-run.json"
+          curl --fail --silent --show-error --retry 2 --proto '=https' --max-filesize 1048576 --max-time 60 \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            "$endpoint" -o "$work/metadata.json"
+          python tools/native_release/artifact_scan.py \
+            --repository "$EXPECTED_REPOSITORY" --repository-id "$EXPECTED_REPOSITORY_ID" \
+            --workflow-id "$EXPECTED_WORKFLOW_ID" --run-id "$EXPECTED_RUN" --artifact-id "$EXPECTED_ARTIFACT" --artifact-name "$EXPECTED_NAME" \
+            --source-sha "$EXPECTED_SOURCE" --sha256 "$EXPECTED_SHA256" --size "$EXPECTED_SIZE" \
+            --metadata "$work/metadata.json" --build-run-metadata "$work/build-run.json" --metadata-only
+          # curl does not forward this Authorization header across origins on redirect.
+          curl --fail --silent --show-error --location --retry 2 --proto '=https' --proto-redir '=https' \
+            --max-filesize "$EXPECTED_SIZE" --max-time 300 \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            "$endpoint/zip" -o "$work/artifact.zip"
+          test "$(stat -c %s "$work/artifact.zip")" = "$EXPECTED_SIZE"
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$work/artifact.zip" | sha256sum --check --strict
+      - name: Install ClamAV and refresh official malware signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clamav clamav-freshclam
+          sudo systemctl stop clamav-freshclam.service || true
+          sudo freshclam --stdout
+          clamscan --version
+      - name: Safely extract and review exact file coverage (fail closed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wrex-artifact-review"
+          python tools/native_release/artifact_scan.py \
+            --repository "$EXPECTED_REPOSITORY" --repository-id "$EXPECTED_REPOSITORY_ID" \
+            --workflow-id "$EXPECTED_WORKFLOW_ID" --run-id "$EXPECTED_RUN" --artifact-id "$EXPECTED_ARTIFACT" --artifact-name "$EXPECTED_NAME" \
+            --source-sha "$EXPECTED_SOURCE" --sha256 "$EXPECTED_SHA256" --size "$EXPECTED_SIZE" \
+            --metadata "$work/metadata.json" --build-run-metadata "$work/build-run.json" --archive "$work/artifact.zip" --work "$work/review"
+      - name: Record review result (not an installation or release authorization)
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/wrex-artifact-review/review/review.json"
+          if [ -f "$report" ]; then
+            python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          coverage = report["coverage"]
+          print("## Pinned artifact security review")
+          print(f"Nonempty ZIP/files reporting OK: {coverage['nonempty_ok']}")
+          print(f"Independently verified empty files: {coverage['verified_empty']}")
+          print(f"Detections reported: {coverage['detections']}")
+          print(f"Unaccounted files: {coverage['unaccounted']}")
+          print(report["limitations"])
+          PY
+          else
+            echo 'No completed security review. Do not run or release this package.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Retain text-only scan evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wrex-security-review-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/wrex-artifact-review/review/review.json
+            ${{ runner.temp }}/wrex-artifact-review/review/scan.log
+          if-no-files-found: ignore
+          retention-days: 30

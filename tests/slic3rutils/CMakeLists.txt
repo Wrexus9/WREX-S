@@ -35,6 +35,7 @@ add_executable(${_TEST_NAME}_tests
     test_network_versions.cpp
     test_orca_cloud_agent.cpp
     test_wrex_local_protocol.cpp
+    test_wrex_media_protocol.cpp
     test_action_source.cpp
     test_option_state_registry.cpp
     test_plugin_host_api.cpp

@@ -1,6 +1,6 @@
 #pragma once
 
-// WREX-C stdio: v1–v6 manual pilots, v7 saved observation, v8 saved control, v9 saved recovery.
+// WREX-C stdio: v1–v6 manual pilots, v7 saved observation, v8 saved control, v9 saved recovery, v10 saved local camera.
 // No transport, credentials or application state live here.
 #include <algorithm>
 #include <cmath>
@@ -55,6 +55,15 @@ inline Json reply(const std::string& frame, std::uint32_t id, std::uint32_t vers
         return true;
     };
     const auto envelope = Json::parse(frame, callback);
+    if (version == 10 && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
+        integer_is(envelope.at("version"), version) && integer_is(envelope.at("id"), id) &&
+        envelope.at("ok").is_boolean() && envelope.at("ok") == false) {
+        // Only the explicit rejection is recoverable; bridge failure or
+        // unknown envelope error ends this read-only session.
+        if (envelope.at("error") == "camera_request_rejected")
+            throw ControlRejected("camera_request_rejected");
+        throw std::runtime_error("Camera bridge failure");
+    }
     if ((version == 6 || version == 9) && exact_keys(envelope, {"version", "id", "ok", "error"}) &&
         integer_is(envelope.at("version"), version) && integer_is(envelope.at("id"), id) &&
         envelope.at("ok").is_boolean() && envelope.at("ok") == false) {

@@ -2,11 +2,18 @@
 #ifdef _WIN32
 #include "I18N.hpp"
 #include "slic3r/Utils/WrexLocalProtocol.hpp"
+#include "slic3r/Utils/WrexMediaProtocol.hpp"
+#include "slic3r/Utils/WrexMediaControl.hpp"
 #include <wx/button.h>
 #include <wx/checkbox.h>
 #include <wx/choice.h>
 #include <wx/dialog.h>
 #include <wx/msgdlg.h>
+#include <wx/statbmp.h>
+#include <wx/image.h>
+#include <wx/bitmap.h>
+#include <wx/mstream.h>
+#include <wx/log.h>
 #include <wx/filepicker.h>
 #include <wx/sizer.h>
 #include <wx/stattext.h>
@@ -22,6 +29,8 @@
 #include <fstream>
 #include <array>
 #include <mutex>
+#include <memory>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -36,7 +45,7 @@ using namespace std::chrono_literals;
 // Sticky process-local fence if a child exit cannot be verified.
 static std::atomic<bool> g_exit_uncertain{false};
 
-// Anonymous pipes: explicitly inherit ONLY the three child stdio handles.
+// Anonymous pipes: explicitly inherit only child stdio and, for v10, two media handles.
 // A job object also disposes of descendants of Windows' venv Python launcher.
 class Handle {
 public:
@@ -74,22 +83,23 @@ private:
 
 class Child {
 public:
-    explicit Child(const std::filesystem::path& root, const std::atomic<bool>& stop, bool transfer = false, bool start_pilot = false, bool active_pilot = false, bool outcome_pilot = false, bool recovery_pilot = false, bool profile_pilot = false, std::atomic<bool>* exited = nullptr, bool saved_control = false) :
-        m_stop(stop), m_version(saved_control ? (recovery_pilot ? 9 : 8) : profile_pilot ? 7 : recovery_pilot ? 6 : outcome_pilot ? 5 : active_pilot ? 4 : start_pilot ? 3 : transfer ? 2 : 1)
+    explicit Child(const std::filesystem::path& root, const std::atomic<bool>& stop, bool transfer = false, bool start_pilot = false, bool active_pilot = false, bool outcome_pilot = false, bool recovery_pilot = false, bool profile_pilot = false, std::atomic<bool>* exited = nullptr, bool saved_control = false, bool camera_pilot = false) :
+        m_stop(stop), m_version(camera_pilot ? 10 : saved_control ? (recovery_pilot ? 9 : 8) : profile_pilot ? 7 : recovery_pilot ? 6 : outcome_pilot ? 5 : active_pilot ? 4 : start_pilot ? 3 : transfer ? 2 : 1)
     {
         require((!start_pilot || transfer) && (!active_pilot || start_pilot) && (!outcome_pilot || active_pilot) &&
                 (!recovery_pilot || (!transfer && !start_pilot && !active_pilot && !outcome_pilot)) &&
                 (!profile_pilot || (!transfer && !start_pilot && !active_pilot && !outcome_pilot && !recovery_pilot)) &&
-                (!saved_control || (!profile_pilot && (transfer || recovery_pilot))));
+                (!saved_control || (!profile_pilot && (transfer || recovery_pilot))) &&
+                (!camera_pilot || (!transfer && !start_pilot && !active_pilot && !outcome_pilot && !recovery_pilot && !profile_pilot && !saved_control && exited)));
         m_exited = exited;
         const auto exe = root / L".venv" / L"Scripts" / L"python.exe";
-        const auto script = root / (saved_control ? L"native_saved_control_bridge.py" : profile_pilot ? L"native_profile_bridge.py" : recovery_pilot ? L"recovery_bridge.py" : transfer ? L"control_bridge.py" : L"local_bridge.py");
+        const auto script = root / (camera_pilot ? L"native_camera_observation.py" : saved_control ? L"native_saved_control_bridge.py" : profile_pilot ? L"native_profile_bridge.py" : recovery_pilot ? L"recovery_bridge.py" : transfer ? L"control_bridge.py" : L"local_bridge.py");
         require(root.is_absolute() && root.root_name().wstring().size() == 2 &&
                 root.root_name().wstring()[1] == L':' && std::filesystem::is_regular_file(exe) &&
                 std::filesystem::is_regular_file(script) && !m_stop);
         // No shell, no PATH lookup, no credentials in the command line or
         // environment. -E/-s ignore Python environment and user site packages.
-        std::wstring command = L"\"" + exe.wstring() + L"\" -E -s -B \"" + script.wstring() + L"\" --stdio" + (saved_control ? (recovery_pilot ? L" --native-saved-recovery-pilot" : outcome_pilot ? L" --native-saved-outcome-pilot" : active_pilot ? L" --native-saved-active-pilot" : start_pilot ? L" --native-saved-start-pilot" : L" --native-saved-transfer") : profile_pilot ? L" --native-saved-observation" : recovery_pilot ? L" --native-recovery-pilot" : outcome_pilot ? L" --native-outcome-pilot" : active_pilot ? L" --native-active-pilot" : start_pilot ? L" --native-start-pilot" : transfer ? L" --native-transfer" : L"");
+        std::wstring command = L"\"" + exe.wstring() + L"\" -E -s -B \"" + script.wstring() + L"\" --stdio" + (camera_pilot ? L" --native-saved-camera-observation" : saved_control ? (recovery_pilot ? L" --native-saved-recovery-pilot" : outcome_pilot ? L" --native-saved-outcome-pilot" : active_pilot ? L" --native-saved-active-pilot" : start_pilot ? L" --native-saved-start-pilot" : L" --native-saved-transfer") : profile_pilot ? L" --native-saved-observation" : recovery_pilot ? L" --native-recovery-pilot" : outcome_pilot ? L" --native-outcome-pilot" : active_pilot ? L" --native-active-pilot" : start_pilot ? L" --native-start-pilot" : transfer ? L" --native-transfer" : L"");
         SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
         Handle in_child, out_child;
         require(CreatePipe(in_child.put(), m_input.put(), &security, 65536) != FALSE);
@@ -100,9 +110,21 @@ public:
                                &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
         require(err.valid());
         Attributes attrs;
-        HANDLE inherits[]{in_child.get(), out_child.get(), err.get()};
+        std::vector<HANDLE> inherits{in_child.get(), out_child.get(), err.get()};
+        Handle media_in_child, media_out_child;
+        if (camera_pilot) {
+            require(CreatePipe(media_in_child.put(), m_media_input.put(), &security, 65536) != FALSE);
+            require(CreatePipe(m_media_output.put(), media_out_child.put(), &security, 65536) != FALSE);
+            require(SetHandleInformation(m_media_input.get(), HANDLE_FLAG_INHERIT, 0) != FALSE);
+            require(SetHandleInformation(m_media_output.get(), HANDLE_FLAG_INHERIT, 0) != FALSE);
+            inherits.push_back(media_in_child.get());
+            inherits.push_back(media_out_child.get());
+            // Only kernel handle values, never credentials or camera addresses.
+            command += L" " + std::to_wstring(reinterpret_cast<std::uintptr_t>(media_in_child.get())) +
+                       L" " + std::to_wstring(reinterpret_cast<std::uintptr_t>(media_out_child.get()));
+        }
         require(UpdateProcThreadAttribute(attrs.get(), 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                          inherits, sizeof(inherits), nullptr, nullptr) != FALSE);
+                                          inherits.data(), inherits.size()*sizeof(HANDLE), nullptr, nullptr) != FALSE);
         STARTUPINFOEXW startup{};
         startup.StartupInfo.cb = sizeof(startup);
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -140,7 +162,9 @@ public:
     Json request(const char* op, const Json& args, bool closing = false,
                  std::chrono::steady_clock::time_point deadline_cap = {})
     {
-        require(m_id < 2147483647 && !m_stop &&
+        const bool camera_closing = m_version == 10 && closing &&
+            (std::string(op) == "close" || std::string(op) == "shutdown");
+        require(m_id < 2147483647 && (!m_stop || camera_closing) &&
             (deadline_cap == std::chrono::steady_clock::time_point{} || std::chrono::steady_clock::now() < deadline_cap));
         const auto id = ++m_id;
         auto data = Json{{"version", m_version}, {"id", id}, {"op", op}, {"args", args}}.dump() + '\n';
@@ -151,13 +175,13 @@ public:
         require(WriteFile(m_input.get(), data.data(), DWORD(data.size()), &written, nullptr) != FALSE &&
                 written == data.size());
         SecureZeroMemory(data.data(), data.size());
-        auto deadline = std::chrono::steady_clock::now() + (closing ? 2s : (m_version >= 2 && std::string(op) == "hello" ? 270s :
+        auto deadline = std::chrono::steady_clock::now() + (closing ? (camera_closing ? 12s : 2s) : (m_version == 10 && std::string(op) == "hello" ? 10s : m_version >= 2 && std::string(op) == "hello" ? 270s :
             (m_version >= 2 && std::string(op) == "execute" ? 180s :
             (m_version >= 4 && (std::string(op) == "active_poll" || std::string(op) == "outcome_poll") ? 12s : 40s))));
         if (deadline_cap != std::chrono::steady_clock::time_point{})
             deadline = (std::min)(deadline, deadline_cap);
         std::string frame;
-        while (std::chrono::steady_clock::now() < deadline && !m_stop) {
+        while (std::chrono::steady_clock::now() < deadline && (!m_stop || camera_closing)) {
             DWORD available = 0;
             require(PeekNamedPipe(m_output.get(), nullptr, 0, nullptr, &available, nullptr) != FALSE);
             if (available != 0) {
@@ -176,6 +200,38 @@ public:
         }
         throw std::runtime_error("WREX-C bridge stopped or timed out");
     }
+
+    // Called only on the dedicated media thread, never the command or UI
+    // thread. One byte into the empty pull pipe, then bounded exact reads.
+    std::pair<WrexMedia::Header, std::vector<std::uint8_t>> pull_media(
+        const WrexMedia::Id& session, const WrexMedia::Id& instance,
+        const std::atomic<bool>& stopped, WrexMedia::Clock::time_point deadline)
+    {
+        require(m_version == 10 && m_media_input.valid() && m_media_output.valid() && !stopped);
+        DWORD written=0;
+        const char pull='F';
+        require(WriteFile(m_media_input.get(), &pull, 1, &written, nullptr) && written==1);
+        auto read_exact = [&](std::uint8_t* data, std::size_t size) {
+            while (size && !stopped && WrexMedia::Clock::now()<deadline) {
+                DWORD available=0;
+                require(PeekNamedPipe(m_media_output.get(),nullptr,0,nullptr,&available,nullptr)!=FALSE);
+                if (!available) { std::this_thread::sleep_for(20ms); continue; }
+                DWORD count=0;
+                const DWORD wanted=DWORD((std::min)(size,std::size_t(available)));
+                require(ReadFile(m_media_output.get(),data,wanted,&count,nullptr) && count && count<=wanted);
+                size-=count; data+=count;
+            }
+            require(!size && !stopped && WrexMedia::Clock::now()<=deadline);
+        };
+        std::array<std::uint8_t,WrexMedia::header_size> raw{};
+        read_exact(raw.data(),raw.size());
+        const auto header=WrexMedia::parse_header(raw,session,instance);
+        std::vector<std::uint8_t> jpeg(header.length);
+        read_exact(jpeg.data(),jpeg.size());
+        return {header,std::move(jpeg)};
+    }
+    // Media thread must already have joined (or be the sole caller).
+    void close_media() { m_media_input.reset(); m_media_output.reset(); }
 
 private:
     // A pipe closing or parent process exiting is not proof descendants
@@ -200,7 +256,7 @@ private:
 
     const std::atomic<bool>& m_stop;
     std::atomic<bool>* m_exited = nullptr;
-    Handle m_input, m_output, m_process, m_job;
+    Handle m_input, m_output, m_process, m_job, m_media_input, m_media_output;
     std::uint32_t m_id = 0, m_version;
 };
 
@@ -1095,6 +1151,80 @@ wxString recovery_prompt(const Json& v)
     return text;
 }
 
+// One latest frame with independent media timing. GUI copies only revisions;
+// a stalled worker cannot extend the displayed frame's freshness.
+class CameraPresentation {
+public:
+    void publish(WrexMedia::Frame frame) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_frame=std::move(frame);
+        m_observed=WrexMedia::Clock::now();
+        ++m_revision;
+    }
+    std::optional<WrexMedia::Frame> read(std::uint64_t& revision) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_frame.state==WrexMedia::State::Preview &&
+            WrexMedia::Clock::now()-m_observed>WrexMedia::frame_max_age) {
+            m_frame={WrexMedia::State::Stale,{},std::nullopt};
+            ++m_revision;
+        }
+        if (revision==m_revision) return std::nullopt;
+        revision=m_revision;
+        return m_frame;
+    }
+private:
+    std::mutex m_mutex;
+    WrexMedia::Frame m_frame{WrexMedia::State::Disabled,{},std::nullopt};
+    WrexMedia::Clock::time_point m_observed{};
+    std::uint64_t m_revision=0;
+};
+
+// Lifetime is nested inside Child. Stop and join before touching its media
+// handles or allowing Child to terminate/release its physical owner.
+class MediaReader {
+public:
+    MediaReader(Child& child, CameraPresentation& view, std::atomic<bool>& stop,
+                const WrexMedia::Id& session, const WrexMedia::Id& instance)
+        : m_child(child), m_stop(stop), m_view(view)
+    {
+        m_view.publish({WrexMedia::State::Connecting,{},std::nullopt});
+        m_thread=std::thread([this,session,instance] {
+            using namespace WrexMedia;
+            Receiver receiver(session,instance);
+            State last=State::Connecting;
+            try {
+                while (!m_stop) {
+                    const auto requested=Clock::now();
+                    auto packet=m_child.pull_media(session,instance,m_stop,requested+pull_deadline);
+                    const bool accepted=receiver.accept(packet.first,std::move(packet.second),requested,Clock::now());
+                    const auto& frame=receiver.snapshot(Clock::now());
+                    // Repeated non-preview states need not repaint. A duplicate
+                    // JPEG does NOT count as a new observation.
+                    if (frame.state!=last || (accepted && frame.state==State::Preview)) {
+                        m_view.publish(frame);
+                        last=frame.state;
+                    }
+                    for (int i=0;i<25 && !m_stop;++i) std::this_thread::sleep_for(20ms);
+                }
+            } catch (...) {
+                // Camera fault does not change the command session or telemetry.
+            }
+            m_view.publish({m_stop ? State::Disabled : State::Unavailable,{},std::nullopt});
+            // EOF is sticky on the child media lane; capture terminates separately.
+            m_child.close_media();
+        });
+    }
+    ~MediaReader() {
+        m_stop=true;
+        if (m_thread.joinable()) m_thread.join();
+    }
+private:
+    Child& m_child;
+    std::atomic<bool>& m_stop;
+    CameraPresentation& m_view;
+    std::thread m_thread;
+};
+
 // A separate, optional saved LAN observation panel. No control/recovery
 // opcodes, profile auto-selection, network on catalog refresh or UI-thread I/O.
 class SavedConnectionsDialog : public wxDialog {
@@ -1146,6 +1276,20 @@ public:
         controls->Add(m_use, 0, wxRIGHT, 8);
         controls->Add(m_disconnect);
         outer->Add(controls, 0, wxALL, 10);
+        auto* camera_actions = new wxBoxSizer(wxHORIZONTAL);
+        m_camera_test = new wxButton(this, wxID_ANY, _L("Test camera bridge offline"));
+        m_camera_open = new wxButton(this, wxID_ANY, _L("Observe with C5P camera"));
+        m_camera_disable = new wxButton(this, wxID_ANY, _L("Stop preview"));
+        camera_actions->Add(m_camera_test,0,wxRIGHT,6);
+        camera_actions->Add(m_camera_open,0,wxRIGHT,6);
+        camera_actions->Add(m_camera_disable);
+        outer->Add(camera_actions,0,wxLEFT | wxRIGHT | wxBOTTOM,10);
+        m_camera_status=new wxStaticText(this,wxID_ANY,_L("Local camera preview is optional."));
+        outer->Add(m_camera_status,0,wxEXPAND | wxLEFT | wxRIGHT,10);
+        m_camera_bitmap=new wxStaticBitmap(this,wxID_ANY,wxBitmap(wxImage(320,180,true)));
+        m_camera_bitmap->SetMinSize(wxSize(320,180));
+        outer->Add(m_camera_bitmap,0,wxALIGN_CENTER | wxALL,6);
+        m_camera_bitmap->Hide();
         m_status = new wxStaticText(this, wxID_ANY, _L("Refresh to view saved printers."));
         outer->Add(m_status, 0, wxEXPAND | wxLEFT | wxRIGHT, 10);
         m_output = new wxTextCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition,
@@ -1184,19 +1328,46 @@ public:
             auto args = target_args(row); args["operatorHandoffConfirmed"] = true;
             launch("open", std::move(args));
         });
+        m_camera_test->Bind(wxEVT_BUTTON,[this](wxCommandEvent&) {
+            launch("camera_test",Json::object());
+        });
+        m_camera_open->Bind(wxEVT_BUTTON,[this](wxCommandEvent&) {
+            const auto row=selected();
+            if (m_busy || !m_exited || row.is_null() || row.at("provider")!="flashforge" ||
+                !m_handoff->GetValue()) return;
+            if (wxMessageBox(_L("Open a local read-only C5P camera and telemetry session? No print command, recording or cloud upload is enabled."),
+                _L("Open camera preview"),wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION,this)!=wxYES) return;
+            auto args=target_args(row); args["operatorHandoffConfirmed"]=true;
+            launch("camera",std::move(args));
+        });
+        m_camera_disable->Bind(wxEVT_BUTTON,[this](wxCommandEvent&) {
+            m_camera_stop=true; // media join/EOF never blocks this UI event
+            m_camera_view.publish({WrexMedia::State::Disabled,{},std::nullopt});
+            update();
+        });
         m_use->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
             const auto row = selected();
             if (m_busy || !m_exited || g_exit_uncertain || row.is_null()) return;
             m_picked = row; // validated catalog row; no connection request here
             EndModal(wxID_OK);
         });
-        m_disconnect->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { if (!m_mutating) stop(); });
+        m_disconnect->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            if (m_camera_mode && m_busy) request_camera_disconnect();
+            else if (!m_mutating) stop();
+        });
         m_choice->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { m_handoff->SetValue(false); update(); });
         m_provider->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { m_serial->Clear(); m_code->Clear(); update(); });
         Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& e) {
-            if (m_mutating && m_busy && e.CanVeto()) e.Veto(); else e.Skip();
+            if (m_camera_mode && m_busy && e.CanVeto()) {
+                request_camera_disconnect();
+                e.Veto();
+            } else if (m_mutating && m_busy && e.CanVeto()) e.Veto();
+            else e.Skip();
         });
-        Bind(wxEVT_BUTTON, [this](wxCommandEvent& e) { if (!m_mutating || !m_busy) e.Skip(); }, wxID_CANCEL);
+        Bind(wxEVT_BUTTON, [this](wxCommandEvent& e) {
+            if (m_camera_mode && m_busy) request_camera_disconnect();
+            else if (!m_mutating || !m_busy) e.Skip();
+        }, wxID_CANCEL);
         Bind(wxEVT_TIMER, [this](wxTimerEvent&) { update(); });
         m_timer.Start(200);
         update();
@@ -1206,7 +1377,7 @@ public:
     Json picked() const { return m_picked; }
 
 private:
-    enum class Phase { Idle, Working, Catalog, Observing, Offline, Failed, Disconnected };
+    enum class Phase { Idle, Working, Catalog, Observing, Offline, Failed, Disconnected, CameraTestPassed };
     Json selected() const {
         const auto i = m_choice->GetSelection();
         if (i == wxNOT_FOUND || static_cast<std::size_t>(i) >= m_rows.size() ||
@@ -1224,8 +1395,16 @@ private:
     void stop() {
         // A local record mutation is not interrupted by a normal close.
         if (!m_mutating) m_stop = true;
+        m_camera_stop=true;
         if (m_thread.joinable()) m_thread.join();
         m_mutating = false;
+        m_handoff->SetValue(false);
+        update();
+    }
+    void request_camera_disconnect() {
+        m_stop=true;
+        m_camera_stop=true;
+        m_camera_view.publish({WrexMedia::State::Disabled,{},std::nullopt});
         m_handoff->SetValue(false);
         update();
     }
@@ -1234,15 +1413,64 @@ private:
         if (m_thread.joinable()) m_thread.join();
         m_stop = false;
         m_mutating = action == "save" || action == "forget";
+        m_camera_mode=action=="camera";
+        m_camera_stop=!m_camera_mode;
+        m_camera_view.publish({m_camera_mode ? WrexMedia::State::Connecting : WrexMedia::State::Disabled,{},std::nullopt});
+        if (m_camera_bitmap->IsShown()!=m_camera_mode) {
+            m_camera_bitmap->Show(m_camera_mode);
+            GetSizer()->SetSizeHints(this);
+            if (m_camera_mode) Fit();
+            Layout();
+        }
         m_busy = true;
         m_handoff->SetValue(false);
         m_output->Clear();
-        if (action != "open") { m_rows = Json::array(); m_choice->Clear(); }
+        if (action != "open" && action!="camera" && action!="camera_test") { m_rows = Json::array(); m_choice->Clear(); }
         set(Phase::Working);
         try {
             m_thread = std::thread([this, action = std::move(action), args = std::move(args)]() mutable {
                 try {
-                    Child child(m_root, m_stop, false, false, false, false, false, true, &m_exited);
+                    const bool camera=action=="camera" || action=="camera_test";
+                    Child child(m_root, m_stop, false, false, false, false, false, !camera, &m_exited, false, camera);
+                    if (camera) {
+                        WrexMedia::validate_hello(child.request("hello",Json::object()));
+                        if (action=="camera_test") {
+                            child.close_media();
+                            require(child.request("shutdown",Json::object(),true)==Json{{"stopped",true}});
+                            set(Phase::CameraTestPassed);
+                        } else {
+                            const auto session=opened(child.request("open",args),"flashforge");
+                            require(session!=args.at("profileId"));
+                            args.clear();
+                            std::unique_ptr<MediaReader> reader;
+                            // An explicitly rejected enable may leave valid
+                            // telemetry. Transport/protocol uncertainty does not.
+                            try {
+                                if (m_camera_stop) child.close_media();
+                                else {
+                                const auto instance=WrexMedia::enabled_instance(
+                                    child.request("camera_enable",Json{{"sessionId",session},{"confirmed",true}}),session);
+                                reader=std::make_unique<MediaReader>(child,m_camera_view,m_camera_stop,
+                                    WrexMedia::id_from_hex(session),instance);
+                                }
+                            } catch (const ControlRejected&) {
+                                child.close_media();
+                                m_camera_view.publish({WrexMedia::State::Unavailable,{},std::nullopt});
+                            }
+                            std::uint32_t sequence=0;
+                            while (!m_stop) {
+                                auto v=snapshot(child.request("poll",Json{{"sessionId",session}}),"flashforge",session,++sequence);
+                                if (v.is_null()) set(Phase::Offline);
+                                else set(Phase::Observing,std::move(v));
+                                for (int i=0;i<150 && !m_stop;++i) std::this_thread::sleep_for(20ms);
+                            }
+                            reader.reset(); // actual media join, then close transaction
+                            child.close_media();
+                            require(child.request("close",Json{{"sessionId",session}},true)==Json{{"closed",true}});
+                            require(child.request("shutdown",Json::object(),true)==Json{{"stopped",true}});
+                            set(Phase::Disconnected);
+                        }
+                    } else {
                     profile_hello(child.request("hello", Json::object()));
                     if (action != "open") {
                         const auto response = child.request(action.c_str(), args);
@@ -1271,7 +1499,10 @@ private:
                             require(child.request("shutdown",Json::object(),true) == Json{{"stopped",true}});
                         } else set(Phase::Disconnected);
                     }
+                    }
                 } catch (...) {
+                    if (action=="camera")
+                        m_camera_view.publish({WrexMedia::State::Unavailable,{},std::nullopt});
                     set(m_stop ? Phase::Disconnected : Phase::Failed);
                 }
                 m_busy = false;
@@ -1312,10 +1543,15 @@ private:
             (!flash || (!m_serial->GetValue().empty() && !m_code->GetValue().empty())));
         m_forget->Enable(ready && chosen);
         m_connect->Enable(ready && chosen && m_handoff->GetValue());
+        m_camera_test->Enable(ready);
+        m_camera_open->Enable(ready && chosen && selected().at("provider")=="flashforge" && m_handoff->GetValue());
+        m_camera_disable->Enable(busy && m_camera_mode && !m_camera_stop);
+        if (m_camera_mode && m_camera_bitmap->IsShown()) update_camera();
+        else m_camera_status->SetLabel(_L("Local camera preview is optional."));
         m_use->Enable(ready && chosen);
         m_handoff->Enable(ready && chosen);
-        m_disconnect->Enable(busy && !m_mutating);
-        m_close->Enable(!busy || !m_mutating);
+        m_disconnect->Enable(busy && !m_mutating && !(m_camera_mode && m_stop));
+        m_close->Enable(!busy || (!m_mutating && !m_camera_mode));
         wxString status, output;
         if (!busy && !m_exited) status = _L("Child exit unverified — close and inspect before restarting WREX-S.");
         else switch (phase) {
@@ -1323,19 +1559,66 @@ private:
         case Phase::Working: status = _L("Working — no printer command authorized."); break;
         case Phase::Catalog: status = _L("Local catalog refreshed — select a printer explicitly."); break;
         case Phase::Observing: status = _L("Connected — observation only"); output = display_snapshot(result); break;
-        case Phase::Offline: status = _L("Printer unreachable — reconnect manually."); break;
+        case Phase::Offline: status = m_camera_mode ? _L("Telemetry unavailable — read-only polling continues.") : _L("Printer unreachable — reconnect manually."); break;
         case Phase::Failed: status = _L("Request failed or uncertain — refresh saved records before trying again."); break;
         case Phase::Disconnected: status = _L("Disconnected — no automatic reconnect."); break;
+        case Phase::CameraTestPassed: status = _L("Camera bridge offline handshake passed — no printer contact."); break;
         }
+        if (m_camera_mode && busy && m_stop)
+            status=_L("Disconnecting — waiting for the owned camera session to exit.");
         m_status->SetLabel(status);
         if (m_output->GetValue() != output) m_output->ChangeValue(output);
     }
 
+    void update_camera() {
+        using WrexMedia::State;
+        // A stop request clears immediately, even if a final in-flight
+        // snapshot happened just before the media worker saw its stop flag.
+        auto frame=m_camera_view.read(m_cam_revision);
+        if (!frame) return;
+        if (m_camera_stop) frame=WrexMedia::Frame{State::Disabled,{},std::nullopt};
+        wxString label;
+        wxImage image(320,180,true);
+        switch (frame->state) {
+        case State::Connecting: label=_L("Camera connecting"); break;
+        case State::Preview: {
+            // Validate SOF before the GUI decoder; use only the JPEG handler.
+            wxMemoryInputStream stream(frame->jpeg.data(),frame->jpeg.size());
+            wxImage decoded;
+            wxLogNull quiet;
+            if (frame->size && decoded.LoadFile(stream,wxBITMAP_TYPE_JPEG) &&
+                decoded.IsOk() && decoded.GetWidth()==frame->size->width &&
+                decoded.GetHeight()==frame->size->height) {
+                const double ratio=(std::min)(320.0/decoded.GetWidth(),180.0/decoded.GetHeight());
+                const int w=(std::max)(1,int(decoded.GetWidth()*ratio));
+                const int h=(std::max)(1,int(decoded.GetHeight()*ratio));
+                image=decoded.Scale(w,h,wxIMAGE_QUALITY_NORMAL);
+                image.Resize(wxSize(320,180),wxPoint((320-w)/2,(180-h)/2),0,0,0);
+                label=_L("Local camera preview");
+            } else label=_L("Camera frame invalid — telemetry independent");
+            break;
+        }
+        case State::Stale: label=_L("Camera frame stale"); break;
+        case State::Stopping: label=_L("Camera stopping"); break;
+        case State::Stopped: label=_L("Camera stopped"); break;
+        case State::Disabled: label=_L("Preview hidden — reconnect to enable again"); break;
+        case State::Unavailable: label=_L("Camera unavailable — telemetry independent"); break;
+        }
+        m_camera_bitmap->SetBitmap(wxBitmap(image));
+        m_camera_status->SetLabel(label);
+    }
     std::filesystem::path m_root;
     wxTimer m_timer;
     std::thread m_thread;
     std::atomic<bool> m_busy{false}, m_stop{false}, m_exited{true};
     bool m_mutating = false; // UI thread only
+    bool m_camera_mode=false; // UI thread only
+    std::atomic<bool> m_camera_stop{true};
+    CameraPresentation m_camera_view;
+    std::uint64_t m_cam_revision=0;
+    wxStaticBitmap* m_camera_bitmap{};
+    wxStaticText* m_camera_status{};
+    wxButton *m_camera_open{}, *m_camera_disable{}, *m_camera_test{};
     std::mutex m_mutex;
     Phase m_phase = Phase::Idle;
     Json m_result, m_rows = Json::array(), m_picked = nullptr;

@@ -10,6 +10,7 @@
 #include <wx/checkbox.h>
 #include <wx/choice.h>
 #include <wx/dialog.h>
+#include <wx/dirdlg.h>
 #include <wx/msgdlg.h>
 #include <wx/statbmp.h>
 #include <wx/image.h>
@@ -2349,6 +2350,41 @@ void show_wrex_local_monitor(wxWindow* parent)
 {
     MonitorDialog dialog(parent);
     dialog.ShowModal();
+}
+// Launch the deliberately separate, offline companion viewer. No control
+// protocol, printer credentials, project paths, or shell command are passed.
+void show_wrex_profile_review(wxWindow* parent)
+{
+    wxDirDialog pick(parent, _L("Choose a trusted E5.1a WREX-C installation"),
+                     wxEmptyString, wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
+    if (pick.ShowModal() != wxID_OK)
+        return;
+    try {
+        const std::filesystem::path root(pick.GetPath().ToStdWstring());
+        const auto exe = root / L".venv" / L"Scripts" / L"python.exe";
+        const auto script = root / L"profile_review_pilot.py";
+        WrexLocal::require(root.is_absolute() && root.root_name().wstring().size() == 2 &&
+                root.root_name().wstring()[1] == L':' &&
+                GetDriveTypeW(root.root_path().c_str()) == DRIVE_FIXED &&
+                std::filesystem::is_regular_file(exe) &&
+                std::filesystem::is_regular_file(script));
+        if (wxMessageBox(_L("Open the read-only profile review from this trusted WREX-C folder? No printer or WREX account will be connected."),
+                         _L("WREX profile review"), wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION, parent) != wxYES)
+            return;
+        std::wstring command = L"\"" + exe.wstring() + L"\" -E -s -B \"" + script.wstring() + L"\"";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        WrexLocal::require(CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE,
+                               CREATE_NO_WINDOW, nullptr, root.c_str(), &startup, &process) != FALSE);
+        // The review window is independent and can be closed without affecting
+        // the slicer or an active WREX-C LAN/control connection.
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    } catch (...) {
+        wxMessageBox(_L("Could not open the offline review. Choose the prepared E5.1a companion and initialize its local Python environment."),
+                     _L("WREX profile review unavailable"), wxOK | wxICON_WARNING, parent);
+    }
 }
 } // namespace Slic3r::GUI
 #endif // _WIN32

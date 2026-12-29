@@ -3646,6 +3646,9 @@ void MainFrame::init_menubar_as_editor()
     append_menu_item(top_menu, wxID_ANY, _L("WREX-C local monitor"), _L("Open the optional read-only LAN monitor"),
         [this](wxCommandEvent&) { show_wrex_local_monitor(this); },
         "", nullptr, []() { return true; }, this);
+    append_menu_item(top_menu, wxID_ANY, _L("WREX profile review (offline pilot)"), _L("Compare a WREX profile package with a protected local snapshot"),
+        [this](wxCommandEvent&) { show_wrex_profile_review(this); },
+        "", nullptr, []() { return true; }, this);
 #endif
     top_menu->AppendSeparator();
 

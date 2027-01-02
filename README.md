@@ -8,7 +8,7 @@ I want to sit down, slice a plate, pick a printer and hit **Send to Print**. I s
 
 If I’m running one printer, it should feel like any other slicer. If I’m running several, I want to see what’s printing, what’s queued and how much filament I have left, all in the same place. I’d like those tools to be there when I need them and stay out of the way when I don’t.
 
-— Marcus Ceballos
+— Wrexus9
 
 ## Current development builds
 

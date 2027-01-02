@@ -10,6 +10,12 @@ If I’m running one printer, it should feel like any other slicer. If I’m run
 
 — Wrexus9
 
+## Development build notice
+
+WREX-S is in active development. Use development builds at your own risk. Back up your profiles and projects before testing. Review sliced output and printer settings before starting a job, follow the printer manufacturer’s safety instructions, and supervise test prints.
+
+WREX-S is provided “as is” under the [GNU Affero General Public License, version 3](LICENSE.txt). See sections 15 and 16 for the warranty disclaimer and limitation of liability.
+
 ## Current development builds
 
 WREX-S is in development and the first public release is pending. The Windows x64 builds referenced below are developer builds. Public releases will appear on [GitHub Releases](https://github.com/Wrexus9/WREX-S/releases).
